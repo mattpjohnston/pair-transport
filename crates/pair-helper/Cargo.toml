@@ -1,0 +1,37 @@
+[package]
+name = "pair-helper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Process-isolated local-first PQ pairing helper daemon (pair-net-helper / baro-net-pair / oap-net-pair)"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "pair-net-helper"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+data-encoding.workspace = true
+iroh.workspace = true
+iroh-base.workspace = true
+iroh-mdns-address-lookup.workspace = true
+iroh-relay.workspace = true
+pair-core = { version = "0.1.0", path = "../pair-core" }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+pair-relay = { version = "0.1.0", path = "../pair-relay" }

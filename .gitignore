@@ -1,0 +1,17 @@
+/target
+**/*.rs.bk
+*.swp
+*.swo
+.DS_Store
+
+# TypeScript / Cloudflare Worker
+edge/pair-edge/node_modules
+edge/pair-edge/dist
+edge/pair-edge/.wrangler
+edge/pair-edge/coverage
+
+# Local temporary scratch / runtime state
+*.sock
+*.pid
+brief.md
+progress.md

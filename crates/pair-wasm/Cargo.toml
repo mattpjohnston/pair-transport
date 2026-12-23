@@ -1,0 +1,27 @@
+[package]
+name = "pair-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Browser/PWA wasm32-unknown-unknown post-quantum iroh 1.7 client over wss:// relay"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+data-encoding.workspace = true
+getrandom = { version = "0.4", features = ["wasm_js"] }
+iroh = { version = "1.7.0", default-features = false, features = ["tls-ring-ml-kem"] }
+iroh-base = { version = "1.7.0", default-features = false, features = ["key", "relay"] }
+iroh-relay = { version = "1.7.0", default-features = false, features = ["tls-ring-ml-kem"] }
+n0-future = "0.3"
+pair-core = { version = "0.1.0", path = "../pair-core" }
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true

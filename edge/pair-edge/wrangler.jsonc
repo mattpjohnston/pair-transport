@@ -1,0 +1,10 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "pair-edge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "vars": {
+    "RAT_SIGNING_KID": "k2026-12",
+    "VAPID_SUBJECT": "mailto:ops@example.com",
+  },
+}

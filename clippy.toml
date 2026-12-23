@@ -1,0 +1,2 @@
+# CI passes: cargo clippy --all-targets -- -D warnings -W clippy::pedantic
+# Silence a pedantic lint only with a reason on the line, and prefer fixing the cause.

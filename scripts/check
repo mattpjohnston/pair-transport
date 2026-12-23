@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+step() {
+  printf '\n==> %s\n' "$1" >&2
+}
+
+step "Rust formatting (cargo fmt --check)"
+cargo fmt --all -- --check
+
+step "Rust lints (cargo clippy --workspace --all-targets)"
+cargo clippy --workspace --all-targets -- -D warnings
+
+step "Rust workspace tests (pair-core, pair-relay, pair-helper)"
+cargo test --workspace
+
+step "Rust helper & relay binaries (for Go E2E)"
+cargo build --bins
+
+step "Rust WASM target check & release size (pair-wasm -> wasm32-unknown-unknown)"
+cargo clippy -p pair-wasm --target wasm32-unknown-unknown -- -D warnings
+cargo build -p pair-wasm --target wasm32-unknown-unknown --release
+
+WASM_PATH="$ROOT/target/wasm32-unknown-unknown/release/pair_wasm.wasm"
+if [[ -f "$WASM_PATH" ]]; then
+  RAW_BYTES=$(wc -c < "$WASM_PATH")
+  GZIP_BYTES=$(gzip -9 -c "$WASM_PATH" | wc -c)
+  if command -v brotli >/dev/null 2>&1; then
+    BROTLI_BYTES=$(brotli -q 11 -c "$WASM_PATH" | wc -c)
+    printf 'pair_wasm.wasm sizes: raw=%s bytes, gzip=%s bytes, brotli=%s bytes\n' \
+      "$RAW_BYTES" "$GZIP_BYTES" "$BROTLI_BYTES" >&2
+  else
+    printf 'pair_wasm.wasm sizes: raw=%s bytes, gzip=%s bytes\n' \
+      "$RAW_BYTES" "$GZIP_BYTES" >&2
+  fi
+fi
+
+step "Go formatting, vet, zero-CGO build, and race E2E tests (go/pairclient)"
+(
+  cd "$ROOT/go/pairclient"
+  UNFORMATTED=$(gofmt -l .)
+  if [[ -n "$UNFORMATTED" ]]; then
+    printf 'Unformatted Go files:\n%s\n' "$UNFORMATTED" >&2
+    exit 1
+  fi
+  CGO_ENABLED=0 go build ./...
+  CGO_ENABLED=0 go vet ./...
+  if command -v golangci-lint >/dev/null 2>&1; then
+    golangci-lint run
+  fi
+  TMPDIR=/tmp GOTMPDIR=/tmp GOMAXPROCS="${GOMAXPROCS:-2}" go test -race -count=1 -v ./...
+)
+
+step "Cloudflare Worker checks (edge/pair-edge)"
+(
+  cd "$ROOT/edge/pair-edge"
+  pnpm format:check
+  pnpm typecheck
+  pnpm lint
+  pnpm test
+)
+
+printf '\nAll pair-transport checks passed.\n' >&2

@@ -1,0 +1,69 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/pair-core",
+    "crates/pair-relay",
+    "crates/pair-helper",
+    "crates/pair-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT OR Apache-2.0"
+authors = ["Matt Johnston"]
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+# Allow common domain patterns where pedantic is noisy.
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+
+[workspace.dependencies]
+clap = { version = "4.5", features = ["derive"] }
+data-encoding = "2.10"
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize", "rand_core", "serde"] }
+getrandom = "0.4"
+hkdf = "0.13.0"
+iroh = { version = "1.7.0", default-features = false, features = ["tls-ring-ml-kem"] }
+iroh-base = { version = "1.7.0", default-features = false, features = ["key", "relay"] }
+iroh-mdns-address-lookup = "0.6.1"
+iroh-relay = { version = "1.7.0", default-features = false, features = ["tls-ring-ml-kem"] }
+libc = "0.2"
+noq = { version = "1.7.0", default-features = false, features = ["ring-ml-kem"] }
+qrcode = { version = "0.15.0", default-features = false }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.12"
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11.3"
+subtle = "2.6"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = { version = "2.5", features = ["serde"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
