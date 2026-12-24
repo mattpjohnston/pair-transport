@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -67,12 +71,16 @@ jobs:
           pnpm typecheck
           pnpm lint
           pnpm test
+      - name: Lint shell and deploy scripts
+        run: |
+          bash -n scripts/check deploy/gcp/provision-e2-micro.sh deploy/cloudflare/deploy-edge.sh
+          shellcheck scripts/check deploy/gcp/provision-e2-micro.sh deploy/cloudflare/deploy-edge.sh
 
   gate:
     name: CI Gate
     needs: [rust, go, edge]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
       - name: Verify all required checks passed
         run: |
