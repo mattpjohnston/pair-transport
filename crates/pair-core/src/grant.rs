@@ -20,6 +20,8 @@ use crate::fs_secure::{SecureFsError, read_verified_bytes, write_atomic_0600};
 pub enum GrantScope {
     /// Baro telemetry read-only (snapshots + backfill; strictly forbids `Shutdown`).
     BaroReadOnly,
+    /// Baro telemetry plus remote daemon configuration and confirmed restart (still forbids `Shutdown`).
+    BaroRemoteConfig,
     /// Open Agent Platform read-only run viewer.
     OapViewer,
     /// Open Agent Platform operator (view runs, approve gates, steer runs).
@@ -36,6 +38,7 @@ impl GrantScope {
             Self::OapViewer => 2,
             Self::OapOperator => 3,
             Self::OapWorker => 4,
+            Self::BaroRemoteConfig => 5,
         }
     }
 
@@ -46,6 +49,7 @@ impl GrantScope {
             2 => Some(Self::OapViewer),
             3 => Some(Self::OapOperator),
             4 => Some(Self::OapWorker),
+            5 => Some(Self::BaroRemoteConfig),
             _ => None,
         }
     }
@@ -60,6 +64,11 @@ impl GrantScope {
             (
                 Self::BaroReadOnly,
                 Capability::BaroReadTelemetry | Capability::BaroRequestBackfill,
+            ) | (
+                Self::BaroRemoteConfig,
+                Capability::BaroReadTelemetry
+                    | Capability::BaroRequestBackfill
+                    | Capability::BaroRemoteConfig,
             ) | (Self::OapViewer, Capability::OapReadRuns)
                 | (
                     Self::OapOperator,
@@ -78,6 +87,8 @@ pub enum Capability {
     BaroReadTelemetry,
     /// Request historical Baro ring-buffer backfill.
     BaroRequestBackfill,
+    /// Inspect, modify, reset, and restart a persistent remote `barod` daemon.
+    BaroRemoteConfig,
     /// Shut down a remote `barod` daemon (always denied over remote pairing).
     BaroShutdown,
     /// View OAP runs and event streams.

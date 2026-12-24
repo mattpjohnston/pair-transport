@@ -1623,6 +1623,116 @@ async fn service_retarget_live_over_pq_relay_and_graceful_helper_shutdown() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn baro_remote_config_enforces_scope_denies_shutdown_and_revokes_admin_tunnel() {
+    let dir = unique_temp_dir("baro-admin");
+    let admin_sock = dir.join("baro-admin.sock");
+    let admin_listener = UnixListener::bind(&admin_sock).expect("bind admin uds");
+    let admin_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = admin_listener.accept().await {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let _ = reader
+                        .get_mut()
+                        .write_all(format!("admin-echo:{line}").as_bytes())
+                        .await;
+                    let _ = reader.get_mut().flush().await;
+                }
+            });
+        }
+    });
+
+    let mut host_cfg = helper_config(dir.join("host"));
+    host_cfg.services.push(RegisteredService {
+        name: "baro-admin".into(),
+        required_capability: Capability::BaroRemoteConfig,
+        target: LocalServiceTarget::UnixSocket(admin_sock.clone()),
+    });
+    let host_core = HelperCore::new(host_cfg).expect("host core");
+    let admin_client = HelperCore::new(helper_config(dir.join("admin-client"))).expect("admin");
+    let ro_client = HelperCore::new(helper_config(dir.join("ro-client"))).expect("ro");
+
+    let host_addrs =
+        pair_helpers_direct(&host_core, &admin_client, GrantScope::BaroRemoteConfig).await;
+    let _ = pair_helpers_direct(&host_core, &ro_client, GrantScope::BaroReadOnly).await;
+
+    // BaroRemoteConfig allows `remote_config` RPC and `baro-admin` tunnel, still blocks `shutdown`.
+    let rc_ok = admin_client
+        .send_baro_request(host_core.endpoint_id(), "remote_config".into(), &host_addrs)
+        .await
+        .expect("admin remote_config rpc");
+    assert!(rc_ok.ok && rc_ok.status == 200, "unexpected: {rc_ok:?}");
+
+    let sd_err = admin_client
+        .send_baro_request(host_core.endpoint_id(), "shutdown".into(), &host_addrs)
+        .await
+        .expect("admin shutdown rpc");
+    assert!(
+        !sd_err.ok && sd_err.status == 403,
+        "expected 403: {sd_err:?}"
+    );
+
+    let (_conn, mut send, mut recv) = admin_client
+        .open_tunnel(host_core.endpoint_id(), "baro-admin".into(), &host_addrs)
+        .await
+        .expect("admin peer opens baro-admin tunnel");
+    send.write_all(b"inspect\n").await.expect("write");
+    send.finish().expect("finish");
+    let reply = recv.read_to_end(256).await.expect("read");
+    assert_eq!(String::from_utf8_lossy(&reply), "admin-echo:inspect\n");
+
+    // BaroReadOnly is rejected on both `remote_config` RPC and `baro-admin` tunnel.
+    let ro_rpc = ro_client
+        .send_baro_request(host_core.endpoint_id(), "remote_config".into(), &host_addrs)
+        .await
+        .expect("ro remote_config rpc");
+    assert!(
+        !ro_rpc.ok && ro_rpc.status == 403,
+        "expected 403: {ro_rpc:?}"
+    );
+
+    let ro_tunnel = ro_client
+        .open_tunnel(host_core.endpoint_id(), "baro-admin".into(), &host_addrs)
+        .await;
+    assert!(
+        ro_tunnel.is_err(),
+        "read-only peer must be denied on baro-admin tunnel"
+    );
+
+    // Revoking admin peer severs an open `baro-admin` tunnel and blocks redial.
+    let (live_conn, live_send, mut live_recv) = admin_client
+        .open_tunnel(host_core.endpoint_id(), "baro-admin".into(), &host_addrs)
+        .await
+        .expect("open live baro-admin tunnel");
+    let _ = live_send;
+    assert!(
+        host_core
+            .revoke_peer_local(admin_client.endpoint_id())
+            .await
+            .expect("revoke admin")
+    );
+    let closed_res = tokio::time::timeout(Duration::from_secs(3), live_recv.read_to_end(64)).await;
+    assert!(
+        closed_res.is_ok(),
+        "revoked baro-admin tunnel must terminate promptly"
+    );
+    live_conn.close(0u32.into(), b"done");
+
+    let redial = admin_client
+        .open_tunnel(host_core.endpoint_id(), "baro-admin".into(), &host_addrs)
+        .await;
+    assert!(redial.is_err(), "revoked peer must not redial baro-admin");
+
+    admin_task.abort();
+    ro_client.shutdown_endpoint().await;
+    admin_client.shutdown_endpoint().await;
+    host_core.shutdown_endpoint().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
 fn read_ready_line(child: &mut std::process::Child) -> serde_json::Value {
     use std::io::{BufRead, Read};
     let stdout = child.stdout.take().expect("stdout pipe");

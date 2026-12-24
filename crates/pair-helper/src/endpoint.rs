@@ -1945,6 +1945,7 @@ async fn handle_baro_stream(
     let required = match req.op.as_str() {
         "snapshot" => Some(Capability::BaroReadTelemetry),
         "request_backfill" => Some(Capability::BaroRequestBackfill),
+        "remote_config" => Some(Capability::BaroRemoteConfig),
         "shutdown" => Some(Capability::BaroShutdown),
         _ => None,
     };

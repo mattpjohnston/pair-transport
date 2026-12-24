@@ -806,3 +806,27 @@ func handleTestWebSocketEcho(t *testing.T, w http.ResponseWriter, r *http.Reques
 	_, _ = rw.Write(out)
 	_ = rw.Flush()
 }
+
+func TestParseDevicePolicyJSONCBaroRemoteConfig(t *testing.T) {
+	p, err := pairclient.ParseDevicePolicyJSONC([]byte(`{
+		"remote_pairing_enabled": true,
+		"allowed_scopes": ["baro_read_only", "baro_remote_config"]
+	}`))
+	if err != nil {
+		t.Fatalf("ParseDevicePolicyJSONC failed: %v", err)
+	}
+	if !p.RemotePairingEnabled || len(p.AllowedScopes) != 2 || p.AllowedScopes[1] != "baro_remote_config" {
+		t.Fatalf("unexpected parsed policy: %+v", p)
+	}
+	def := pairclient.DefaultWorkstationPolicy()
+	found := false
+	for _, s := range def.AllowedScopes {
+		if s == "baro_remote_config" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected baro_remote_config in DefaultWorkstationPolicy, got %+v", def.AllowedScopes)
+	}
+}
