@@ -110,12 +110,14 @@ pub struct TunnelOpenResponse {
     pub error: Option<String>,
 }
 
-/// Local UDS JSON-RPC request envelope.
+/// Local UDS or authenticated loopback TCP JSON-RPC request envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UdsRequest {
     pub method: String,
     #[serde(default)]
     pub params: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
 }
 
 /// Local UDS JSON-RPC response envelope.

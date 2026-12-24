@@ -33,6 +33,31 @@ jobs:
       - run: cargo clippy --locked -p pair-wasm --target wasm32-unknown-unknown -- -D warnings
       - run: cargo build --locked -p pair-wasm --target wasm32-unknown-unknown --release
 
+  cross-platform:
+    name: Cross-platform (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cross-${{ matrix.os }}
+      - run: cargo clippy --locked -p pair-core -p pair-helper --all-targets -- -D warnings
+      - run: cargo test --locked -p pair-core -p pair-helper
+      - name: Verify static-CRT Windows pair-net-helper release build
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --locked --release -p pair-helper --bin pair-net-helper
+          ./target/release/pair-net-helper.exe --version
+
   go:
     name: Go zero-CGO & E2E tests
     runs-on: ubuntu-latest
@@ -80,13 +105,13 @@ jobs:
 
   gate:
     name: CI Gate
-    needs: [rust, go, edge]
+    needs: [rust, cross-platform, go, edge]
     if: always()
     runs-on: ubuntu-slim
     steps:
       - name: Verify all required checks passed
         run: |
-          if [[ "${{ needs.rust.result }}" != "success" || "${{ needs.go.result }}" != "success" || "${{ needs.edge.result }}" != "success" ]]; then
+          if [[ "${{ needs.rust.result }}" != "success" || "${{ needs.cross-platform.result }}" != "success" || "${{ needs.go.result }}" != "success" || "${{ needs.edge.result }}" != "success" ]]; then
             echo "One or more required jobs failed."
             exit 1
           fi

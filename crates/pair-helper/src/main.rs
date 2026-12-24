@@ -12,6 +12,7 @@ use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
+    version,
     name = "pair-net-helper",
     about = "Local-first post-quantum pairing helper daemon"
 )]
@@ -119,7 +120,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(unix)]
     wait_for_shutdown(&server, &mut sigterm).await?;
     #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await?;
+    tokio::select! {
+        res = tokio::signal::ctrl_c() => {
+            res?;
+        }
+        () = server.wait_for_shutdown() => {}
+    }
 
     server.shutdown().await;
     Ok(())

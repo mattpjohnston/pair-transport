@@ -82,29 +82,40 @@ pub(crate) fn read_verified_bytes(
             });
         }
 
-        if meta.len() > MAX_SECURE_FILE_BYTES {
-            return Err(SecureFsError::FileTooLarge {
-                path: path.display().to_string(),
-            });
-        }
+        read_bounded_file(path, file, meta.len())
+    }
 
-        let mut buf = Vec::new();
-        let mut limited = file.take(MAX_SECURE_FILE_BYTES + 1);
-        limited
-            .read_to_end(&mut buf)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let _ = reject_group_world_read;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
             .map_err(|source| SecureFsError::Io {
                 path: path.display().to_string(),
                 source,
             })?;
-        if (buf.len() as u64) > MAX_SECURE_FILE_BYTES {
-            return Err(SecureFsError::FileTooLarge {
+        let meta = file.metadata().map_err(|source| SecureFsError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(SecureFsError::SymlinkRejected {
                 path: path.display().to_string(),
             });
         }
-        Ok(buf)
+        if !meta.file_type().is_file() {
+            return Err(SecureFsError::NotRegularFile {
+                path: path.display().to_string(),
+            });
+        }
+        read_bounded_file(path, file, meta.len())
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = reject_group_world_read;
         let meta = fs::symlink_metadata(path).map_err(|source| SecureFsError::Io {
@@ -129,21 +140,35 @@ pub(crate) fn read_verified_bytes(
                     path: path.display().to_string(),
                     source,
                 })?;
-        let mut buf = Vec::new();
-        let mut limited = file.take(MAX_SECURE_FILE_BYTES + 1);
-        limited
-            .read_to_end(&mut buf)
-            .map_err(|source| SecureFsError::Io {
-                path: path.display().to_string(),
-                source,
-            })?;
-        if (buf.len() as u64) > MAX_SECURE_FILE_BYTES {
-            return Err(SecureFsError::FileTooLarge {
-                path: path.display().to_string(),
-            });
-        }
-        Ok(buf)
+        read_bounded_file(path, file, meta.len())
     }
+}
+
+fn read_bounded_file(path: &Path, file: fs::File, meta_len: u64) -> Result<Vec<u8>, SecureFsError> {
+    if meta_len > MAX_SECURE_FILE_BYTES {
+        return Err(SecureFsError::FileTooLarge {
+            path: path.display().to_string(),
+        });
+    }
+    let mut buf = Vec::new();
+    let mut limited = file.take(MAX_SECURE_FILE_BYTES + 1);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|source| SecureFsError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+    if (buf.len() as u64) > MAX_SECURE_FILE_BYTES {
+        return Err(SecureFsError::FileTooLarge {
+            path: path.display().to_string(),
+        });
+    }
+    Ok(buf)
+}
+
+/// Atomically writes `contents` to `path` with `0600` permissions on Unix, rejecting symlinks.
+pub fn write_secret_file_0600(path: &Path, contents: &[u8]) -> Result<(), SecureFsError> {
+    write_atomic_0600(path, contents)
 }
 
 /// Atomically writes `contents` to `path` with `0600` permissions, rejecting symlinks.
