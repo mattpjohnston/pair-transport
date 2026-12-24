@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 data-encoding.workspace = true
+getrandom.workspace = true
 iroh.workspace = true
 iroh-base.workspace = true
 iroh-mdns-address-lookup.workspace = true
@@ -26,6 +27,7 @@ rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

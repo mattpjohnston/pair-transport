@@ -7,13 +7,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use data_encoding::HEXLOWER;
+use data_encoding::{HEXLOWER, HEXLOWER_PERMISSIVE};
 use iroh::endpoint::{Connection, Endpoint, presets};
 use iroh::{EndpointAddr, RelayMode, RelayProtocolVersion};
 use iroh_base::RelayUrl;
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use iroh_relay::tls::CaTlsConfig;
 use iroh_relay::{RelayConfig, RelayMap};
+use pair_core::fs_secure::{SecureFsError, read_secret_file_0600};
 use pair_core::grant::{Capability, KnownHostRecord, KnownHostStore, PeerGrant, TrustedPeerStore};
 use pair_core::identity::{EndpointId, IdentityKeypair};
 use pair_core::invite::{PairInvite, render_ansi_qr};
@@ -53,6 +54,13 @@ const POLICY_WATCH_INTERVAL: Duration = Duration::from_millis(250);
 pub enum LocalServiceTarget {
     /// Loopback TCP address (e.g. `127.0.0.1:8080` for `oap server`).
     LoopbackTcp(SocketAddr),
+    /// Loopback TCP address authenticated with a 32-byte raw preface read from `token_file`.
+    AuthenticatedLoopbackTcp {
+        /// Loopback TCP socket address (e.g. `127.0.0.1:54321`).
+        addr: SocketAddr,
+        /// Absolute path to a symlink-free owner-only file containing 64 hex characters (32 bytes).
+        token_file: PathBuf,
+    },
     /// Local Unix domain socket path (e.g. `barod.sock`).
     #[cfg(unix)]
     UnixSocket(PathBuf),
@@ -63,6 +71,9 @@ impl LocalServiceTarget {
     pub fn to_target_string(&self) -> String {
         match self {
             Self::LoopbackTcp(addr) => addr.to_string(),
+            Self::AuthenticatedLoopbackTcp { addr, token_file } => {
+                format!("tcp-auth:{addr};token_file={}", token_file.display())
+            }
             #[cfg(unix)]
             Self::UnixSocket(path) => format!("unix:{}", path.display()),
         }
@@ -111,13 +122,37 @@ pub fn parse_service_spec(spec: &str) -> Result<RegisteredService, HelperError> 
     })
 }
 
-/// Parses and validates a local service target string (`127.0.0.1:port`, `[::1]:port`, or
-/// `unix:/abs/path/to.sock` on Unix).
+/// Parses and validates a local service target string (`127.0.0.1:port`, `[::1]:port`,
+/// `tcp-auth:127.0.0.1:port;token_file=/abs/path`, or `unix:/abs/path/to.sock` on Unix).
 pub fn parse_service_target(target_str: &str) -> Result<LocalServiceTarget, HelperError> {
     if target_str.is_empty() {
         return Err(HelperError::InvalidRequest(
             "service target must not be empty".into(),
         ));
+    }
+
+    if let Some(rest) = target_str.strip_prefix("tcp-auth:") {
+        let Some((addr_str, path_str)) = rest.split_once(";token_file=") else {
+            return Err(HelperError::InvalidRequest(format!(
+                "invalid tcp-auth target `{target_str}`: expected tcp-auth:host:port;token_file=/abs/path"
+            )));
+        };
+        if path_str.is_empty() || path_str.contains('\0') {
+            return Err(HelperError::InvalidRequest(
+                "tcp-auth token_file must be non-empty and contain no NUL bytes".into(),
+            ));
+        }
+        let addr: SocketAddr = addr_str.parse().map_err(|err| {
+            HelperError::InvalidRequest(format!(
+                "invalid tcp-auth address `{addr_str}`: expected loopback host:port ({err})"
+            ))
+        })?;
+        let target = LocalServiceTarget::AuthenticatedLoopbackTcp {
+            addr,
+            token_file: PathBuf::from(path_str),
+        };
+        validate_service_target(&target)?;
+        return Ok(target);
     }
 
     if let Some(raw_path) = target_str.strip_prefix("unix:") {
@@ -171,6 +206,57 @@ pub fn validate_service_target(target: &LocalServiceTarget) -> Result<(), Helper
                 )));
             }
             Ok(())
+        }
+        LocalServiceTarget::AuthenticatedLoopbackTcp { addr, token_file } => {
+            if !addr.ip().is_loopback() {
+                return Err(HelperError::InvalidRequest(format!(
+                    "service target `{addr}` must be a loopback address"
+                )));
+            }
+            if addr.port() == 0 {
+                return Err(HelperError::InvalidRequest(format!(
+                    "service target `{addr}` must specify a non-zero port"
+                )));
+            }
+            if !token_file.is_absolute() {
+                return Err(HelperError::InvalidRequest(format!(
+                    "tcp-auth token_file `{}` must be an absolute path",
+                    token_file.display()
+                )));
+            }
+            match std::fs::symlink_metadata(token_file) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(HelperError::PermissionDenied(format!(
+                            "refusing tcp-auth token_file symlink `{}`",
+                            token_file.display()
+                        )));
+                    }
+                    if !meta.file_type().is_file() {
+                        return Err(HelperError::InvalidRequest(format!(
+                            "tcp-auth token_file `{}` is not a regular file",
+                            token_file.display()
+                        )));
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = meta.permissions().mode() & 0o777;
+                        if (mode & 0o077) != 0 {
+                            return Err(HelperError::PermissionDenied(format!(
+                                "insecure permissions {mode:#o} on tcp-auth token_file `{}`",
+                                token_file.display()
+                            )));
+                        }
+                    }
+                    Ok(())
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(HelperError::PermissionDenied(format!(
+                    "cannot inspect tcp-auth token_file `{}`: {err}",
+                    token_file.display()
+                ))),
+            }
         }
         #[cfg(unix)]
         LocalServiceTarget::UnixSocket(path) => {
@@ -2163,6 +2249,9 @@ async fn splice_local_service(
                 }
             }
         }
+        LocalServiceTarget::AuthenticatedLoopbackTcp { addr, token_file } => {
+            splice_authenticated_tcp(addr, &token_file, send, recv).await;
+        }
         #[cfg(unix)]
         LocalServiceTarget::UnixSocket(path) => {
             if let Err((status, msg)) = verify_unix_socket_connect_target(&path) {
@@ -2198,6 +2287,132 @@ async fn splice_local_service(
             }
         }
     }
+}
+
+async fn splice_authenticated_tcp(
+    addr: SocketAddr,
+    token_file: &Path,
+    mut send: iroh::endpoint::SendStream,
+    recv: iroh::endpoint::RecvStream,
+) {
+    if !addr.ip().is_loopback() {
+        send_tunnel_error(
+            &mut send,
+            403,
+            format!("permission_denied: non-loopback target {addr}"),
+        )
+        .await;
+        return;
+    }
+    if !token_file.is_absolute() {
+        send_tunnel_error(
+            &mut send,
+            403,
+            format!(
+                "permission_denied: tcp-auth token_file {} must be absolute",
+                token_file.display()
+            ),
+        )
+        .await;
+        return;
+    }
+    let secret = match read_admin_auth_secret(token_file) {
+        Ok(secret) => secret,
+        Err((status, msg)) => {
+            send_tunnel_error(&mut send, status, msg).await;
+            return;
+        }
+    };
+    match TcpStream::connect(addr).await {
+        Ok(mut local_tcp) => {
+            if let Err(err) = async {
+                local_tcp.write_all(&secret).await?;
+                local_tcp.flush().await
+            }
+            .await
+            {
+                send_tunnel_error(
+                    &mut send,
+                    502,
+                    format!("failed to authenticate local target {addr}: {err}"),
+                )
+                .await;
+                return;
+            }
+            if write_json_line(
+                &mut send,
+                &TunnelOpenResponse {
+                    ok: true,
+                    status: 200,
+                    error: None,
+                },
+            )
+            .await
+            .is_err()
+            {
+                return;
+            }
+            let mut quic_duplex = tokio::io::join(recv, send);
+            let _ = tokio::io::copy_bidirectional(&mut quic_duplex, &mut local_tcp).await;
+        }
+        Err(err) => {
+            send_tunnel_error(
+                &mut send,
+                502,
+                format!("failed to connect local target {addr}: {err}"),
+            )
+            .await;
+        }
+    }
+}
+
+fn read_admin_auth_secret(token_file: &Path) -> Result<[u8; 32], (u16, String)> {
+    let raw = read_secret_file_0600(token_file).map_err(|err| match err {
+        SecureFsError::SymlinkRejected { .. }
+        | SecureFsError::NotRegularFile { .. }
+        | SecureFsError::InsecurePermissions { .. } => (403, format!("permission_denied: {err}")),
+        SecureFsError::FileTooLarge { .. } | SecureFsError::Io { .. } => {
+            (502, format!("failed to read tcp-auth token_file: {err}"))
+        }
+    })?;
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| {
+            (
+                502,
+                format!(
+                    "tcp-auth token_file {} is not valid UTF-8",
+                    token_file.display()
+                ),
+            )
+        })?
+        .trim();
+    if text.len() != 64 {
+        return Err((
+            502,
+            format!(
+                "tcp-auth token_file {} must contain 64 hex characters",
+                token_file.display()
+            ),
+        ));
+    }
+    let decoded = HEXLOWER_PERMISSIVE.decode(text.as_bytes()).map_err(|err| {
+        (
+            502,
+            format!(
+                "tcp-auth token_file {} contains invalid hex: {err}",
+                token_file.display()
+            ),
+        )
+    })?;
+    decoded.try_into().map_err(|_| {
+        (
+            502,
+            format!(
+                "tcp-auth token_file {} did not decode to 32 bytes",
+                token_file.display()
+            ),
+        )
+    })
 }
 
 fn parse_join_pending(

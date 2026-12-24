@@ -10,30 +10,35 @@
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use iroh::endpoint::{Endpoint, presets};
 use iroh::{EndpointAddr, RelayMode};
+use pair_core::fs_secure::write_secret_file_0600;
 use pair_core::grant::{Capability, GrantScope};
 use pair_core::identity::IdentityKeypair;
 use pair_core::pq::classical_only_provider_for_testing;
+#[cfg(unix)]
 use pair_core::token::{TokenKeyring, TokenSigner, TokenTier};
-use pair_helper::endpoint::{
-    HelperConfig, HelperCore, LocalServiceTarget, RegisteredService,
-    load_relay_auth_token_with_env, parse_service_spec,
-};
+use pair_helper::endpoint::{HelperConfig, HelperCore, LocalServiceTarget, parse_service_spec};
+#[cfg(unix)]
+use pair_helper::endpoint::{RegisteredService, load_relay_auth_token_with_env};
 use pair_helper::protocol::{
     ALPN_PAIR_CONTROL, ConfirmPairingParams, JoinParams, OpenPairingParams, RemoteControlResponse,
     RetargetServiceParams, StatusResult, UdsRequest, UdsResponse,
 };
 #[cfg(unix)]
 use pair_helper::uds::UdsControlServer;
-use pair_relay::{PairRelayConfig, PairRelayServer};
+use pair_helper::uds::{ControlDescriptor, LoopbackControlServer};
 #[cfg(unix)]
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
+use pair_relay::{PairRelayConfig, PairRelayServer};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 
@@ -67,6 +72,7 @@ async fn uds_rpc(
     let req = UdsRequest {
         method: method.to_string(),
         params,
+        auth_token: None,
     };
     let mut line = serde_json::to_vec(&req).expect("serialize");
     line.push(b'\n');
@@ -522,7 +528,6 @@ async fn policy_fail_closed_blocks_all_helper_network_operations() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[cfg(unix)]
 async fn pair_helpers_direct(
     host: &std::sync::Arc<HelperCore>,
     client: &std::sync::Arc<HelperCore>,
@@ -1748,4 +1753,296 @@ fn read_ready_line(child: &mut std::process::Child) -> serde_json::Value {
         panic!("child exited before printing ready banner (status={status:?}): {err_out}");
     }
     serde_json::from_str(&line).expect("parse ready banner json")
+}
+
+async fn loopback_rpc(
+    desc: &ControlDescriptor,
+    method: &str,
+    params: serde_json::Value,
+    auth_token: Option<String>,
+) -> UdsResponse {
+    let mut stream = TcpStream::connect(&desc.addr)
+        .await
+        .expect("connect loopback control");
+    let req = UdsRequest {
+        method: method.to_string(),
+        params,
+        auth_token,
+    };
+    let mut line = serde_json::to_vec(&req).expect("serialize");
+    line.push(b'\n');
+    stream.write_all(&line).await.expect("write rpc");
+    stream.flush().await.expect("flush rpc");
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).await.expect("read rpc");
+    serde_json::from_str(&resp_line).expect("parse loopback rpc response")
+}
+
+#[tokio::test]
+async fn loopback_control_server_auth_dial_retarget_and_shutdown() {
+    let dir = unique_temp_dir("loopback-ctrl");
+    let desc_path = dir.join("helper-ctrl.json");
+
+    let backend_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind backend tcp");
+    let backend_addr = backend_listener.local_addr().expect("backend addr");
+    let backend_task = tokio::spawn(async move {
+        while let Ok((mut conn, _)) = backend_listener.accept().await {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut conn);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let reply = format!("tcp-echo:{line}");
+                    let _ = reader.get_mut().write_all(reply.as_bytes()).await;
+                    let _ = reader.get_mut().flush().await;
+                }
+            });
+        }
+    });
+
+    let host_core = HelperCore::new(helper_config(dir.join("host"))).expect("host core");
+    let client_core = HelperCore::new(helper_config(dir.join("client"))).expect("client core");
+
+    let host_server =
+        LoopbackControlServer::bind(&desc_path, host_core.clone()).expect("bind host ctrl");
+    let client_desc_path = dir.join("client-ctrl.json");
+    let client_server = LoopbackControlServer::bind(&client_desc_path, client_core.clone())
+        .expect("bind client ctrl");
+
+    let host_desc: ControlDescriptor =
+        serde_json::from_slice(&fs::read(&desc_path).expect("read host desc")).expect("parse desc");
+    let client_desc: ControlDescriptor =
+        serde_json::from_slice(&fs::read(&client_desc_path).expect("read client desc"))
+            .expect("parse client desc");
+    assert_eq!(host_desc.version, 1);
+    assert_eq!(host_desc.token.len(), 64);
+
+    // Missing or wrong token must receive 403 before touching RPC handlers or shutdown.
+    let missing = loopback_rpc(&host_desc, "status", serde_json::json!({}), None).await;
+    assert!(
+        !missing.ok && missing.status == 403,
+        "expected 403: {missing:?}"
+    );
+    let wrong = loopback_rpc(
+        &host_desc,
+        "helper.shutdown",
+        serde_json::json!({}),
+        Some("0".repeat(64)),
+    )
+    .await;
+    assert!(!wrong.ok && wrong.status == 403, "expected 403: {wrong:?}");
+    assert!(!host_server.is_shutting_down());
+
+    // Valid token executes status, pairing.open, service.retarget, dial splice, and helper.shutdown.
+    let status_resp = loopback_rpc(
+        &host_desc,
+        "status",
+        serde_json::json!({}),
+        Some(host_desc.token.clone()),
+    )
+    .await;
+    assert!(status_resp.ok, "status failed: {status_resp:?}");
+    let st: StatusResult =
+        serde_json::from_value(status_resp.result.expect("status result")).expect("decode status");
+    assert_eq!(st.endpoint_id, host_core.endpoint_id());
+
+    let host_addrs = pair_helpers_direct(&host_core, &client_core, GrantScope::BaroReadOnly).await;
+
+    let open_resp = loopback_rpc(
+        &host_desc,
+        "pairing.open",
+        serde_json::to_value(OpenPairingParams {
+            scope: GrantScope::BaroReadOnly,
+            ttl_secs: 60,
+            grant_ttl_secs: None,
+            host_label: Some("win-host".into()),
+            base_fragment_url: None,
+            terminal_cols: None,
+            terminal_rows: None,
+        })
+        .expect("json"),
+        Some(host_desc.token.clone()),
+    )
+    .await;
+    assert!(open_resp.ok, "pairing.open failed: {open_resp:?}");
+
+    let retarget_resp = loopback_rpc(
+        &host_desc,
+        "service.retarget",
+        serde_json::to_value(RetargetServiceParams {
+            name: "baro-telemetry".into(),
+            target: backend_addr.to_string(),
+            required_capability: Some(Capability::BaroReadTelemetry),
+        })
+        .expect("json"),
+        Some(host_desc.token.clone()),
+    )
+    .await;
+    assert!(retarget_resp.ok, "retarget failed: {retarget_resp:?}");
+
+    let mut dial_stream = TcpStream::connect(&client_desc.addr)
+        .await
+        .expect("connect dial");
+    let dial_req = UdsRequest {
+        method: "dial".into(),
+        params: serde_json::json!({
+            "peer_eid": host_core.endpoint_id().to_hex(),
+            "service": "baro-telemetry",
+            "direct_addrs": host_addrs,
+        }),
+        auth_token: Some(client_desc.token.clone()),
+    };
+    let mut dial_line = serde_json::to_vec(&dial_req).expect("json");
+    dial_line.push(b'\n');
+    dial_stream.write_all(&dial_line).await.expect("write dial");
+    dial_stream.flush().await.expect("flush dial");
+    let mut dial_reader = BufReader::new(dial_stream);
+    let mut dial_resp_line = String::new();
+    dial_reader
+        .read_line(&mut dial_resp_line)
+        .await
+        .expect("read dial resp");
+    let dial_resp: UdsResponse = serde_json::from_str(&dial_resp_line).expect("parse dial resp");
+    assert!(dial_resp.ok, "dial failed: {dial_resp:?}");
+    dial_reader
+        .get_mut()
+        .write_all(b"hello-loopback\n")
+        .await
+        .expect("write payload");
+    dial_reader.get_mut().flush().await.expect("flush payload");
+    let mut echoed = String::new();
+    dial_reader
+        .read_line(&mut echoed)
+        .await
+        .expect("read echoed payload");
+    assert_eq!(echoed, "tcp-echo:hello-loopback\n");
+    drop(dial_reader);
+
+    let sd_resp = loopback_rpc(
+        &host_desc,
+        "helper.shutdown",
+        serde_json::json!({}),
+        Some(host_desc.token.clone()),
+    )
+    .await;
+    assert!(sd_resp.ok, "shutdown failed: {sd_resp:?}");
+    tokio::time::timeout(Duration::from_secs(3), host_server.wait_for_shutdown())
+        .await
+        .expect("shutdown signal");
+    host_server.shutdown().await;
+    assert!(
+        !desc_path.exists(),
+        "owned descriptor must be removed on shutdown"
+    );
+
+    client_server.shutdown().await;
+    assert!(
+        !client_desc_path.exists(),
+        "client descriptor must be removed on shutdown"
+    );
+    backend_task.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn tcp_auth_service_target_validation_and_pq_tunnel_preface() {
+    let dir = unique_temp_dir("tcp-auth");
+    let token_path = dir.join("admin.token");
+    let secret = [0xab_u8; 32];
+    let secret_hex = data_encoding::HEXLOWER.encode(&secret);
+    write_secret_file_0600(&token_path, format!("{secret_hex}\n").as_bytes())
+        .expect("write token file");
+
+    // Validate strict target rejection cases.
+    assert!(
+        parse_service_spec("bad-ip=baro_remote_config=tcp-auth:192.168.1.2:9000;token_file=/tmp/a")
+            .is_err()
+    );
+    assert!(
+        parse_service_spec("bad-port=baro_remote_config=tcp-auth:127.0.0.1:0;token_file=/tmp/a")
+            .is_err()
+    );
+    assert!(
+        parse_service_spec(
+            "rel-tok=baro_remote_config=tcp-auth:127.0.0.1:9000;token_file=rel.token"
+        )
+        .is_err()
+    );
+    assert!(parse_service_spec("no-tok=baro_remote_config=tcp-auth:127.0.0.1:9000").is_err());
+    #[cfg(unix)]
+    {
+        let sym = dir.join("sym.token");
+        std::os::unix::fs::symlink(&token_path, &sym).expect("symlink");
+        assert!(
+            parse_service_spec(&format!(
+                "sym=baro_remote_config=tcp-auth:127.0.0.1:9000;token_file={}",
+                sym.display()
+            ))
+            .is_err()
+        );
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let spec_str = format!(
+        "baro-admin=baro_remote_config=tcp-auth:{addr};token_file={}",
+        token_path.display()
+    );
+    let parsed = parse_service_spec(&spec_str).expect("valid tcp-auth spec");
+    assert_eq!(
+        parsed.target.to_target_string(),
+        format!("tcp-auth:{addr};token_file={}", token_path.display())
+    );
+    assert!(matches!(
+        parsed.target,
+        LocalServiceTarget::AuthenticatedLoopbackTcp { .. }
+    ));
+
+    let backend_task = tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut preface = [0u8; 32];
+                if conn.read_exact(&mut preface).await.is_err() || preface != secret {
+                    return;
+                }
+                let mut reader = BufReader::new(&mut conn);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let reply = format!("authed:{line}");
+                    let _ = reader.get_mut().write_all(reply.as_bytes()).await;
+                    let _ = reader.get_mut().flush().await;
+                }
+            });
+        }
+    });
+
+    let mut host_cfg = helper_config(dir.join("host"));
+    host_cfg.services.push(parsed);
+    let host_core = HelperCore::new(host_cfg).expect("host core");
+    let client_core = HelperCore::new(helper_config(dir.join("client"))).expect("client core");
+    let host_addrs =
+        pair_helpers_direct(&host_core, &client_core, GrantScope::BaroRemoteConfig).await;
+
+    let (_conn, mut send, mut recv) = client_core
+        .open_tunnel(host_core.endpoint_id(), "baro-admin".into(), &host_addrs)
+        .await
+        .expect("open tcp-auth tunnel");
+    send.write_all(b"ping\n").await.expect("write");
+    send.finish().expect("finish");
+    let reply = recv.read_to_end(256).await.expect("read");
+    assert_eq!(String::from_utf8_lossy(&reply), "authed:ping\n");
+
+    // Deleting or corrupting token_file must fail tunnel opening cleanly.
+    fs::remove_file(&token_path).expect("remove token");
+    let missing_res = client_core
+        .open_tunnel(host_core.endpoint_id(), "baro-admin".into(), &host_addrs)
+        .await;
+    assert!(missing_res.is_err(), "missing token_file must fail tunnel");
+
+    backend_task.abort();
+    client_core.shutdown_endpoint().await;
+    host_core.shutdown_endpoint().await;
+    let _ = fs::remove_dir_all(&dir);
 }
