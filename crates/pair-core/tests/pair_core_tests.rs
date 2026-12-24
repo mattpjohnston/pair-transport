@@ -569,3 +569,44 @@ fn supervisor_handles_last_working_route_make_before_break_suspend_and_cursor() 
     assert_eq!(sup.state(), SupervisorState::Idle);
     let _ = EndpointId::from_bytes;
 }
+
+#[test]
+fn baro_remote_config_scope_round_trip_capabilities_and_policy_allowlist() {
+    assert_eq!(GrantScope::BaroRemoteConfig.to_wire_byte(), 5);
+    assert_eq!(
+        GrantScope::from_wire_byte(5),
+        Some(GrantScope::BaroRemoteConfig)
+    );
+
+    let host_kp = IdentityKeypair::generate().expect("csprng");
+    let invite = PairInvite::generate(
+        host_kp.endpoint_id(),
+        "https://relay.example.com/",
+        1_800_000_000,
+        GrantScope::BaroRemoteConfig,
+    )
+    .expect("generate invite");
+    let decoded =
+        PairInvite::decode(&invite.encode().expect("encode invite")).expect("decode invite");
+    assert_eq!(decoded.scope, GrantScope::BaroRemoteConfig);
+
+    assert!(GrantScope::BaroRemoteConfig.permits(Capability::BaroReadTelemetry));
+    assert!(GrantScope::BaroRemoteConfig.permits(Capability::BaroRequestBackfill));
+    assert!(GrantScope::BaroRemoteConfig.permits(Capability::BaroRemoteConfig));
+    assert!(!GrantScope::BaroRemoteConfig.permits(Capability::BaroShutdown));
+    assert!(!GrantScope::BaroRemoteConfig.permits(Capability::LocalPairingAdmin));
+
+    assert!(GrantScope::BaroReadOnly.permits(Capability::BaroReadTelemetry));
+    assert!(GrantScope::BaroReadOnly.permits(Capability::BaroRequestBackfill));
+    assert!(!GrantScope::BaroReadOnly.permits(Capability::BaroRemoteConfig));
+
+    let default_policy = DevicePolicy::default_workstation();
+    assert!(default_policy.allows_scope(GrantScope::BaroRemoteConfig));
+
+    let ro_only = DevicePolicy::parse_jsonc(
+        r#"{"remote_pairing_enabled": true, "allowed_scopes": ["baro_read_only"]}"#,
+    )
+    .expect("parse read-only policy");
+    assert!(ro_only.allows_scope(GrantScope::BaroReadOnly));
+    assert!(!ro_only.allows_scope(GrantScope::BaroRemoteConfig));
+}

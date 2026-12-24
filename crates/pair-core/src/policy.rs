@@ -62,6 +62,7 @@ pub struct DevicePolicy {
 fn default_allowed_scopes() -> Vec<GrantScope> {
     vec![
         GrantScope::BaroReadOnly,
+        GrantScope::BaroRemoteConfig,
         GrantScope::OapViewer,
         GrantScope::OapOperator,
         GrantScope::OapWorker,

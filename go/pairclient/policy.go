@@ -45,6 +45,7 @@ func DefaultWorkstationPolicy() DevicePolicy {
 		RemotePairingEnabled: true,
 		AllowedScopes: []string{
 			"baro_read_only",
+			"baro_remote_config",
 			"oap_viewer",
 			"oap_operator",
 			"oap_worker",
@@ -88,7 +89,7 @@ type rawDevicePolicy struct {
 
 func isValidGrantScope(scope string) bool {
 	switch scope {
-	case "baro_read_only", "oap_viewer", "oap_operator", "oap_worker":
+	case "baro_read_only", "baro_remote_config", "oap_viewer", "oap_operator", "oap_worker":
 		return true
 	default:
 		return false
