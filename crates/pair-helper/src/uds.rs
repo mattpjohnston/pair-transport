@@ -16,6 +16,8 @@ use data_encoding::HEXLOWER;
 #[cfg(unix)]
 use pair_core::identity::IdentityKeypair;
 #[cfg(unix)]
+use tokio::io::AsyncWriteExt;
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 #[cfg(unix)]
 use tokio::task::JoinHandle;
@@ -29,7 +31,8 @@ use crate::endpoint::{HelperCore, HelperError, read_json_line_unbuffered, write_
 #[cfg(unix)]
 use crate::protocol::{
     BaroRpcParams, ConfirmPairingParams, DialParams, JoinParams, OpenPairingParams,
-    RejectPairingParams, RevokePeerParams, UdsRequest, UdsResponse,
+    RejectPairingParams, RetargetServiceParams, RevokePeerParams, ShutdownResult, UdsRequest,
+    UdsResponse,
 };
 
 /// Running local `0600` UDS server for `pair-helper`.
@@ -64,8 +67,15 @@ impl UdsControlServer {
                         match accepted {
                             Ok((stream, _addr)) => {
                                 let handler_core = Arc::clone(&loop_core);
+                                let handler_cancel = loop_cancel.clone();
                                 tokio::spawn(async move {
-                                    handle_uds_client(handler_core, stream, expected_uid).await;
+                                    handle_uds_client(
+                                        handler_core,
+                                        stream,
+                                        expected_uid,
+                                        handler_cancel,
+                                    )
+                                    .await;
                                 });
                             }
                             Err(err) => {
@@ -94,6 +104,16 @@ impl UdsControlServer {
     /// Returns a reference to the underlying [`HelperCore`].
     pub fn core(&self) -> &Arc<HelperCore> {
         &self.core
+    }
+
+    /// Waits until shutdown is requested (for example via local UDS `helper.shutdown`).
+    pub async fn wait_for_shutdown(&self) {
+        self.cancel.cancelled().await;
+    }
+
+    /// Returns true once shutdown has been signaled.
+    pub fn is_shutting_down(&self) -> bool {
+        self.cancel.is_cancelled()
     }
 
     /// Gracefully shuts down the UDS listener, endpoint, and cleans up the socket file.
@@ -135,15 +155,11 @@ fn bind_atomic_0600_uds(path: &Path) -> Result<(UnixListener, u32), HelperError>
         )));
     }
 
-    // Bind on a private temporary name first, apply 0600 permissions, then rename atomically so
-    // the socket never appears at `path` with relaxed umask permissions.
+    // Bind on a short private temporary name first, apply 0600 permissions, then rename atomically
+    // so the socket never appears at `path` with relaxed umask permissions and stays within SUN_LEN.
     let rand_key = IdentityKeypair::generate()?;
-    let suffix = HEXLOWER.encode(&rand_key.endpoint_id().as_bytes()[..6]);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("pair.sock");
-    let tmp_path = parent.join(format!(".{file_name}.bind.{suffix}"));
+    let suffix = HEXLOWER.encode(&rand_key.endpoint_id().as_bytes()[..4]);
+    let tmp_path = parent.join(format!(".p.{suffix}"));
 
     let listener = UnixListener::bind(&tmp_path).map_err(|err| {
         HelperError::Transport(format!("bind temp uds {}: {err}", tmp_path.display()))
@@ -174,7 +190,12 @@ fn bind_atomic_0600_uds(path: &Path) -> Result<(UnixListener, u32), HelperError>
 }
 
 #[cfg(unix)]
-async fn handle_uds_client(core: Arc<HelperCore>, mut stream: UnixStream, expected_uid: u32) {
+async fn handle_uds_client(
+    core: Arc<HelperCore>,
+    mut stream: UnixStream,
+    expected_uid: u32,
+    shutdown_cancel: CancellationToken,
+) {
     match stream.peer_cred() {
         Ok(cred) if cred.uid() == expected_uid => {}
         Ok(cred) => {
@@ -210,6 +231,18 @@ async fn handle_uds_client(core: Arc<HelperCore>, mut stream: UnixStream, expect
     };
 
     debug!(method = %req.method, "handling local UDS request");
+    if req.method == "helper.shutdown" {
+        let _ = write_json_line(
+            &mut stream,
+            &UdsResponse::success(ShutdownResult {
+                shutting_down: true,
+            }),
+        )
+        .await;
+        let _ = stream.shutdown().await;
+        shutdown_cancel.cancel();
+        return;
+    }
     if req.method == "dial" {
         let params: DialParams = match serde_json::from_value(req.params) {
             Ok(p) => p,
@@ -302,6 +335,13 @@ async fn dispatch_control_rpc(core: &Arc<HelperCore>, req: UdsRequest) -> UdsRes
                 Err(err) => UdsResponse::error(error_to_status(&err), err.to_string()),
             },
             Err(err) => UdsResponse::error(400, format!("invalid baro.request params: {err}")),
+        },
+        "service.retarget" => match serde_json::from_value::<RetargetServiceParams>(req.params) {
+            Ok(params) => match core.retarget_service(params) {
+                Ok(res) => UdsResponse::success(res),
+                Err(err) => UdsResponse::error(error_to_status(&err), err.to_string()),
+            },
+            Err(err) => UdsResponse::error(400, format!("invalid service.retarget params: {err}")),
         },
         "network.change" => {
             core.notify_network_change().await;

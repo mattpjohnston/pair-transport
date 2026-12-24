@@ -197,12 +197,13 @@ func TestEndToEndGoPairClientThroughHelperAndRelay(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	// 1. Start a real local Go HTTP + RFC 6455 WebSocket loopback target server (simulating `oap server`).
+	// 1. Start two real local Go HTTP + RFC 6455 WebSocket loopback target servers so we can verify
+	// both initial dialing and live in-place `service.retarget` over the PQ relay.
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/health":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"status":"ok","via":"pair-transport"}`)
+			_, _ = io.WriteString(w, `{"status":"ok","via":"pair-transport","backend":"A"}`)
 		case "/ws/worker":
 			handleTestWebSocketEcho(t, w, r)
 		default:
@@ -211,6 +212,17 @@ func TestEndToEndGoPairClientThroughHelperAndRelay(t *testing.T) {
 	}))
 	defer backend.Close()
 	backendAddr := strings.TrimPrefix(backend.URL, "http://")
+
+	backendB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/health" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"status":"ok","via":"pair-transport","backend":"B"}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer backendB.Close()
+	backendBAddr := strings.TrimPrefix(backendB.URL, "http://")
 
 	tmp := t.TempDir()
 
@@ -469,6 +481,165 @@ func TestEndToEndGoPairClientThroughHelperAndRelay(t *testing.T) {
 	}
 	if string(echoBuf) != string(payload) {
 		t.Fatalf("ws echo mismatch: got %q want %q", string(echoBuf), string(payload))
+	}
+
+	// 10. Exercise local UDS `service.retarget` live from backend A -> backend B without restart!
+	retargeted, err := hostClient.RetargetService(ctx, pairclient.RetargetServiceRequest{
+		Name:   "oap-http",
+		Target: backendBAddr,
+	})
+	if err != nil {
+		t.Fatalf("RetargetService failed: %v", err)
+	}
+	if retargeted.Target != backendBAddr || retargeted.Created {
+		t.Fatalf("unexpected RetargetService response: %+v", retargeted)
+	}
+
+	httpClientB := &http.Client{
+		Timeout: 15 * time.Second,
+		Transport: &http.Transport{
+			DialContext: oapClient.DialContext,
+		},
+	}
+	httpReqB, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+hostEID+"/api/v1/health", nil)
+	if err != nil {
+		t.Fatalf("new http request B: %v", err)
+	}
+	httpRespB, err := httpClientB.Do(httpReqB)
+	if err != nil {
+		t.Fatalf("HTTP GET after RetargetService failed: %v", err)
+	}
+	defer func() {
+		_ = httpRespB.Body.Close()
+	}()
+	bodyB, err := io.ReadAll(httpRespB.Body)
+	if err != nil {
+		t.Fatalf("read http body B: %v", err)
+	}
+	if httpRespB.StatusCode != http.StatusOK || !strings.Contains(string(bodyB), `"backend":"B"`) {
+		t.Fatalf("expected backend B response after RetargetService, got status=%d body=%s", httpRespB.StatusCode, string(bodyB))
+	}
+
+	// 11. Exercise local UDS `helper.shutdown` -> graceful exit 0 and clean socket removal!
+	if err := hostClient.ShutdownHelper(ctx); err != nil {
+		t.Fatalf("ShutdownHelper failed: %v", err)
+	}
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- hostCmd.Wait()
+	}()
+	select {
+	case waitErr := <-waitDone:
+		if waitErr != nil {
+			t.Fatalf("expected clean exit 0 from host pair-net-helper, got: %v", waitErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for host pair-net-helper graceful exit")
+	}
+	if _, err := os.Lstat(hostSock); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected host socket %s to be removed on graceful shutdown, got err=%v", hostSock, err)
+	}
+}
+
+// Regression test: local control/lifecycle RPCs (Status, RetargetService, ShutdownHelper) MUST
+// remain callable over the local 0600 UDS even when PolicyPath disables pairing or fails closed,
+// while CheckAvailable and pairing/dial RPCs continue returning ErrPolicyDisabled.
+func TestGoClientLocalControlRPCsWorkWhenPolicyDisabled(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	helperBin := findBinary(t, repoRoot, "pair-net-helper")
+	if helperBin == "" {
+		t.Fatalf("pair-net-helper binary must be built before running test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	tmp := t.TempDir()
+	policyPath := filepath.Join(tmp, "device-policy.jsonc")
+	if err := os.WriteFile(policyPath, []byte(`{"remote_pairing_enabled": false}`), 0o644); err != nil {
+		t.Fatalf("write disabled policy: %v", err)
+	}
+
+	sockPath := filepath.Join(tmp, "helper.sock")
+	stateDir := filepath.Join(tmp, "state")
+	cmd := exec.CommandContext(
+		ctx,
+		helperBin,
+		"--uds-path", sockPath,
+		"--state-dir", stateDir,
+		"--policy-path", policyPath,
+		"--service", "oap-http=oap_read_runs=127.0.0.1:18080",
+		"--print-ready-json",
+	)
+	_ = startProcessAndReadReady(t, cmd)
+
+	client := pairclient.NewClient(pairclient.ClientConfig{
+		SocketPath: sockPath,
+		PolicyPath: policyPath,
+	})
+
+	// Policy-gated checks and pairing RPCs must still return ErrPolicyDisabled.
+	if err := client.CheckAvailable(); !errors.Is(err, pairclient.ErrPolicyDisabled) {
+		t.Fatalf("expected ErrPolicyDisabled from CheckAvailable, got %v", err)
+	}
+	if _, err := client.OpenPairing(ctx, pairclient.OpenPairingRequest{Scope: "oap_viewer"}); !errors.Is(err, pairclient.ErrPolicyDisabled) {
+		t.Fatalf("expected ErrPolicyDisabled from OpenPairing, got %v", err)
+	}
+
+	// Status() must succeed and truthfully report PolicyEnabled == false.
+	st, err := client.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status should succeed when policy is disabled: %v", err)
+	}
+	if st.PolicyEnabled {
+		t.Fatal("expected Status.PolicyEnabled == false")
+	}
+
+	// Corrupt policy file -> Status() must still succeed and surface non-empty PolicyError!
+	if err := os.WriteFile(policyPath, []byte(`{ malformed jsonc`), 0o644); err != nil {
+		t.Fatalf("write malformed policy: %v", err)
+	}
+	stBad, err := client.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status should succeed on fail-closed policy: %v", err)
+	}
+	if stBad.PolicyEnabled || stBad.PolicyError == "" {
+		t.Fatalf("expected PolicyEnabled=false and non-empty PolicyError, got %+v", stBad)
+	}
+
+	// RetargetService() must succeed while policy is disabled.
+	retargeted, err := client.RetargetService(ctx, pairclient.RetargetServiceRequest{
+		Name:   "oap-http",
+		Target: "127.0.0.1:19090",
+	})
+	if err != nil {
+		t.Fatalf("RetargetService should succeed while policy disabled: %v", err)
+	}
+	if retargeted.Target != "127.0.0.1:19090" {
+		t.Fatalf("unexpected retargeted target: %+v", retargeted)
+	}
+
+	// ShutdownHelper() must cleanly shut down the helper with exit 0 and remove the socket!
+	if err := client.ShutdownHelper(ctx); err != nil {
+		t.Fatalf("ShutdownHelper should succeed while policy disabled: %v", err)
+	}
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+	select {
+	case waitErr := <-waitDone:
+		if waitErr != nil {
+			t.Fatalf("expected exit 0 on ShutdownHelper, got: %v", waitErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for helper graceful shutdown")
+	}
+	if _, err := os.Lstat(sockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected socket %s to be removed, got err=%v", sockPath, err)
 	}
 }
 

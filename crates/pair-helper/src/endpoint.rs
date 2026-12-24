@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -37,20 +37,36 @@ use crate::protocol::{
     ALPN_PAIR_BARO, ALPN_PAIR_CONTROL, ALPN_PAIR_TUNNEL, BaroFrameRequest, BaroFrameResponse,
     ConfirmPairingParams, JoinParams, JoinResult, OpenPairingParams, OpenPairingResult,
     PendingInviteSummary, RejectPairingParams, RemoteControlRequest, RemoteControlResponse,
-    StatusResult, TunnelOpenRequest, TunnelOpenResponse,
+    RetargetServiceParams, RetargetServiceResult, StatusResult, TunnelOpenRequest,
+    TunnelOpenResponse,
 };
 
 const MAX_CONTROL_LINE_BYTES: usize = 16 * 1024;
+const MAX_RELAY_AUTH_TOKEN_BYTES: usize = 16 * 1024;
 const JOIN_CONFIRM_TIMEOUT: Duration = Duration::from_secs(300);
+const REJECT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(2);
+const REJECT_CLOSE_GRACE: Duration = Duration::from_millis(500);
+const POLICY_WATCH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Local backend target bridged by [`ALPN_PAIR_TUNNEL`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalServiceTarget {
     /// Loopback TCP address (e.g. `127.0.0.1:8080` for `oap server`).
     LoopbackTcp(SocketAddr),
     /// Local Unix domain socket path (e.g. `barod.sock`).
     #[cfg(unix)]
     UnixSocket(PathBuf),
+}
+
+impl LocalServiceTarget {
+    /// Formats this service target using canonical CLI / RPC notation.
+    pub fn to_target_string(&self) -> String {
+        match self {
+            Self::LoopbackTcp(addr) => addr.to_string(),
+            #[cfg(unix)]
+            Self::UnixSocket(path) => format!("unix:{}", path.display()),
+        }
+    }
 }
 
 /// Service authorization mapping for tunneled streams.
@@ -62,6 +78,222 @@ pub struct RegisteredService {
     pub required_capability: Capability,
     /// Local target to splice authenticated streams into.
     pub target: LocalServiceTarget,
+}
+
+/// Parses a `--service` CLI specification (`name=capability=target`) where `target` is either a
+/// loopback TCP address (`127.0.0.1:port` / `[::1]:port`) or a Unix domain socket
+/// (`unix:/abs/path/to.sock` on Unix).
+pub fn parse_service_spec(spec: &str) -> Result<RegisteredService, HelperError> {
+    let mut parts = spec.splitn(3, '=');
+    let name = parts
+        .next()
+        .filter(|s| !s.is_empty() && s.trim() == *s)
+        .ok_or_else(|| {
+            HelperError::InvalidRequest(format!("invalid --service `{spec}`: missing name"))
+        })?;
+    let cap_str = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| {
+        HelperError::InvalidRequest(format!("invalid --service `{spec}`: missing capability"))
+    })?;
+    let target_str = parts.next().filter(|s| !s.is_empty()).ok_or_else(|| {
+        HelperError::InvalidRequest(format!("invalid --service `{spec}`: missing target"))
+    })?;
+
+    let required_capability: Capability =
+        serde_json::from_value(serde_json::Value::String(cap_str.to_string())).map_err(|err| {
+            HelperError::InvalidRequest(format!("unknown capability `{cap_str}`: {err}"))
+        })?;
+    let target = parse_service_target(target_str)?;
+
+    Ok(RegisteredService {
+        name: name.to_string(),
+        required_capability,
+        target,
+    })
+}
+
+/// Parses and validates a local service target string (`127.0.0.1:port`, `[::1]:port`, or
+/// `unix:/abs/path/to.sock` on Unix).
+pub fn parse_service_target(target_str: &str) -> Result<LocalServiceTarget, HelperError> {
+    if target_str.is_empty() {
+        return Err(HelperError::InvalidRequest(
+            "service target must not be empty".into(),
+        ));
+    }
+
+    if let Some(raw_path) = target_str.strip_prefix("unix:") {
+        #[cfg(unix)]
+        {
+            if raw_path.is_empty() {
+                return Err(HelperError::InvalidRequest(
+                    "unix service target path must not be empty".into(),
+                ));
+            }
+            if raw_path.contains('\0') {
+                return Err(HelperError::InvalidRequest(
+                    "unix service target path must not contain NUL bytes".into(),
+                ));
+            }
+            let target = LocalServiceTarget::UnixSocket(PathBuf::from(raw_path));
+            validate_service_target(&target)?;
+            return Ok(target);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = raw_path;
+            return Err(HelperError::InvalidRequest(
+                "unix: service targets are only supported on Unix platforms".into(),
+            ));
+        }
+    }
+
+    let addr: SocketAddr = target_str.parse().map_err(|err| {
+        HelperError::InvalidRequest(format!(
+            "invalid service target `{target_str}`: expected loopback host:port or unix:/abs/path ({err})"
+        ))
+    })?;
+    let target = LocalServiceTarget::LoopbackTcp(addr);
+    validate_service_target(&target)?;
+    Ok(target)
+}
+
+/// Validates security invariants for a [`LocalServiceTarget`] before registering or retargeting it.
+pub fn validate_service_target(target: &LocalServiceTarget) -> Result<(), HelperError> {
+    match target {
+        LocalServiceTarget::LoopbackTcp(addr) => {
+            if !addr.ip().is_loopback() {
+                return Err(HelperError::InvalidRequest(format!(
+                    "service target `{addr}` must be a loopback address"
+                )));
+            }
+            if addr.port() == 0 {
+                return Err(HelperError::InvalidRequest(format!(
+                    "service target `{addr}` must specify a non-zero port"
+                )));
+            }
+            Ok(())
+        }
+        #[cfg(unix)]
+        LocalServiceTarget::UnixSocket(path) => {
+            use std::os::unix::fs::FileTypeExt;
+            if !path.is_absolute() {
+                return Err(HelperError::InvalidRequest(format!(
+                    "unix service target `{}` must be an absolute path",
+                    path.display()
+                )));
+            }
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(HelperError::PermissionDenied(format!(
+                            "refusing unix service target symlink `{}`",
+                            path.display()
+                        )));
+                    }
+                    if !meta.file_type().is_socket() {
+                        return Err(HelperError::InvalidRequest(format!(
+                            "unix service target `{}` exists and is not a unix socket",
+                            path.display()
+                        )));
+                    }
+                    Ok(())
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(HelperError::PermissionDenied(format!(
+                    "cannot inspect unix service target `{}`: {err}",
+                    path.display()
+                ))),
+            }
+        }
+    }
+}
+
+/// Resolves a `rat_v1` relay auth token from at most one mutually exclusive source:
+/// direct CLI value, named environment variable, or `0600` symlink-free file.
+pub fn load_relay_auth_token(
+    direct: Option<&str>,
+    env_var: Option<&str>,
+    file_path: Option<&Path>,
+) -> Result<Option<String>, HelperError> {
+    load_relay_auth_token_with_env(direct, env_var, file_path, |name| std::env::var(name))
+}
+
+/// Like [`load_relay_auth_token`], with an injectable environment lookup for safe unit testing.
+pub fn load_relay_auth_token_with_env<F>(
+    direct: Option<&str>,
+    env_var: Option<&str>,
+    file_path: Option<&Path>,
+    lookup_env: F,
+) -> Result<Option<String>, HelperError>
+where
+    F: FnOnce(&str) -> Result<String, std::env::VarError>,
+{
+    let provided = usize::from(direct.is_some())
+        + usize::from(env_var.is_some())
+        + usize::from(file_path.is_some());
+    if provided > 1 {
+        return Err(HelperError::InvalidRequest(
+            "only one of --relay-auth-token, --relay-auth-token-env, or --relay-auth-token-file may be specified".into(),
+        ));
+    }
+
+    if let Some(raw) = direct {
+        return sanitize_relay_auth_token(raw, "--relay-auth-token").map(Some);
+    }
+
+    if let Some(var_name) = env_var {
+        let trimmed_name = var_name.trim();
+        if trimmed_name.is_empty() {
+            return Err(HelperError::InvalidRequest(
+                "--relay-auth-token-env variable name must not be empty".into(),
+            ));
+        }
+        let raw = lookup_env(trimmed_name).map_err(|err| {
+            HelperError::InvalidRequest(format!(
+                "relay auth token env var `{trimmed_name}` is unset or invalid UTF-8: {err}"
+            ))
+        })?;
+        return sanitize_relay_auth_token(&raw, &format!("env var `{trimmed_name}`")).map(Some);
+    }
+
+    if let Some(path) = file_path {
+        let bytes = pair_core::fs_secure::read_secret_file_0600(path).map_err(|err| match err {
+            pair_core::fs_secure::SecureFsError::SymlinkRejected { .. }
+            | pair_core::fs_secure::SecureFsError::NotRegularFile { .. }
+            | pair_core::fs_secure::SecureFsError::InsecurePermissions { .. } => {
+                HelperError::PermissionDenied(err.to_string())
+            }
+            other => HelperError::InvalidRequest(other.to_string()),
+        })?;
+        let raw = String::from_utf8(bytes).map_err(|err| {
+            HelperError::InvalidRequest(format!(
+                "relay auth token file `{}` is not valid UTF-8: {err}",
+                path.display()
+            ))
+        })?;
+        return sanitize_relay_auth_token(&raw, &format!("file `{}`", path.display())).map(Some);
+    }
+
+    Ok(None)
+}
+
+fn sanitize_relay_auth_token(raw: &str, source: &str) -> Result<String, HelperError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(HelperError::InvalidRequest(format!(
+            "relay auth token from {source} is empty"
+        )));
+    }
+    if trimmed.len() > MAX_RELAY_AUTH_TOKEN_BYTES {
+        return Err(HelperError::InvalidRequest(format!(
+            "relay auth token from {source} exceeds maximum length ({MAX_RELAY_AUTH_TOKEN_BYTES} bytes)"
+        )));
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err(HelperError::InvalidRequest(format!(
+            "relay auth token from {source} contains control characters"
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Configuration for [`HelperCore`].
@@ -119,8 +351,15 @@ pub enum HelperError {
 #[derive(Debug)]
 struct ActiveEndpoint {
     endpoint: Endpoint,
+    mdns_active: bool,
     cancel: CancellationToken,
     accept_task: JoinHandle<()>,
+}
+
+#[derive(Debug)]
+struct PolicyWatcherSlot {
+    cancel: CancellationToken,
+    task: JoinHandle<()>,
 }
 
 #[derive(Debug)]
@@ -132,12 +371,13 @@ struct PendingDecisionWaiter {
 /// Core pairing helper state shared across UDS handlers and incoming QUIC streams.
 ///
 /// Lock ordering invariant (when acquiring multiple mutexes): `invites` -> `waiters`.
+/// `services`, `peers`, `known_hosts`, `active_connections`, `outbound_connections`, and
+/// `policy_watcher` are leaf locks never held while acquiring any other mutex.
 #[derive(Debug)]
 pub struct HelperCore {
     config: HelperConfig,
     identity: IdentityKeypair,
-    policy: DevicePolicy,
-    policy_error: Option<String>,
+    services: Mutex<BTreeMap<String, RegisteredService>>,
     /// Inbound peer grants (devices authorized to call *this* host's local services).
     peers: Mutex<TrustedPeerStore>,
     /// Outbound paired hosts (remote hosts *this* client joined; never confers inbound access).
@@ -146,12 +386,37 @@ pub struct HelperCore {
     waiters: Mutex<BTreeMap<String, PendingDecisionWaiter>>,
     next_waiter_id: AtomicU64,
     active_connections: Mutex<BTreeMap<EndpointId, Vec<Connection>>>,
+    outbound_connections: Mutex<Vec<Connection>>,
+    suspended_by_policy: AtomicBool,
+    policy_watcher: Mutex<Option<PolicyWatcherSlot>>,
     endpoint_slot: AsyncMutex<Option<ActiveEndpoint>>,
+}
+
+impl Drop for HelperCore {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.policy_watcher.lock()
+            && let Some(slot) = guard.take()
+        {
+            slot.cancel.cancel();
+        }
+    }
 }
 
 impl HelperCore {
     /// Initializes helper state from `config` without opening any network sockets while idle.
     pub fn new(config: HelperConfig) -> Result<Arc<Self>, HelperError> {
+        let mut services = BTreeMap::new();
+        for svc in &config.services {
+            if svc.name.is_empty() || svc.name.trim() != svc.name {
+                return Err(HelperError::InvalidRequest(format!(
+                    "invalid service name `{}`",
+                    svc.name
+                )));
+            }
+            validate_service_target(&svc.target)?;
+            services.insert(svc.name.clone(), svc.clone());
+        }
+
         let key_path = config.state_dir.join("identity.key");
         let peers_path = config.state_dir.join("trusted_peers.json");
         let known_hosts_path = config.state_dir.join("known_hosts.json");
@@ -162,27 +427,259 @@ impl HelperCore {
         let known_hosts = KnownHostStore::load_or_empty(&known_hosts_path)?;
         let invites = HostInviteStore::load_or_empty(&invites_path)?;
 
-        let (policy, policy_error) = match &config.policy_path {
-            Some(path) => {
-                let eval = evaluate_optional_policy_file(path);
-                (eval.effective, eval.error.map(|e| e.to_string()))
-            }
-            None => (DevicePolicy::default_workstation(), None),
-        };
-
         Ok(Arc::new(Self {
             config,
             identity,
-            policy,
-            policy_error,
+            services: Mutex::new(services),
             peers: Mutex::new(peers),
             known_hosts: Mutex::new(known_hosts),
             invites: Mutex::new(invites),
             waiters: Mutex::new(BTreeMap::new()),
             next_waiter_id: AtomicU64::new(1),
             active_connections: Mutex::new(BTreeMap::new()),
+            outbound_connections: Mutex::new(Vec::new()),
+            suspended_by_policy: AtomicBool::new(false),
+            policy_watcher: Mutex::new(None),
             endpoint_slot: AsyncMutex::new(None),
         }))
+    }
+
+    /// Re-evaluates `config.policy_path` (if configured) using fail-closed semantics.
+    pub fn current_policy(&self) -> (DevicePolicy, Option<String>) {
+        match &self.config.policy_path {
+            Some(path) => {
+                let eval = evaluate_optional_policy_file(path);
+                (eval.effective, eval.error.map(|e| e.to_string()))
+            }
+            None => (DevicePolicy::default_workstation(), None),
+        }
+    }
+
+    /// Evicts any already-open peer connections (inbound & outbound) and pending join waiters
+    /// that are no longer authorized under `policy`. Preserves lock ordering (`invites` ->
+    /// `waiters`; leaf locks never nested).
+    fn evict_unauthorized_sessions(&self, policy: &DevicePolicy, policy_error: Option<&str>) {
+        let relay_disallowed = self
+            .config
+            .relay_url
+            .as_deref()
+            .is_some_and(|url| Self::enforce_relay_url_allowed(policy, url).is_err());
+
+        if !policy.remote_pairing_enabled || relay_disallowed {
+            let reason = if policy.remote_pairing_enabled {
+                "configured relay url is disallowed by device-policy.jsonc"
+            } else {
+                policy_error.unwrap_or("remote pairing disabled by device policy")
+            };
+            let drained_conns: Vec<Connection> = self
+                .active_connections
+                .lock()
+                .map(|mut map| std::mem::take(&mut *map).into_values().flatten().collect())
+                .unwrap_or_default();
+            for conn in drained_conns {
+                conn.close(1u32.into(), b"policy_disabled");
+            }
+
+            let drained_outbound: Vec<Connection> = self
+                .outbound_connections
+                .lock()
+                .map(|mut list| std::mem::take(&mut *list))
+                .unwrap_or_default();
+            for conn in drained_outbound {
+                conn.close(1u32.into(), b"policy_disabled");
+            }
+
+            let drained_waiters: Vec<PendingDecisionWaiter> = self
+                .waiters
+                .lock()
+                .map(|mut map| std::mem::take(&mut *map).into_values().collect())
+                .unwrap_or_default();
+            for waiter in drained_waiters {
+                let _ = waiter.tx.send(RemoteControlResponse::Error {
+                    status: 403,
+                    code: "policy_disabled".into(),
+                    message: reason.to_string(),
+                });
+            }
+            return;
+        }
+
+        self.evict_disallowed_scope_sessions(policy);
+    }
+
+    fn evict_disallowed_scope_sessions(&self, policy: &DevicePolicy) {
+        let tracked_eids: Vec<EndpointId> = self
+            .active_connections
+            .lock()
+            .map(|map| map.keys().copied().collect())
+            .unwrap_or_default();
+        if !tracked_eids.is_empty() {
+            let now = now_unix();
+            let to_evict: Vec<EndpointId> = self
+                .peers
+                .lock()
+                .map(|peers| {
+                    tracked_eids
+                        .into_iter()
+                        .filter(|eid| {
+                            !peers
+                                .get_active(eid, now)
+                                .is_some_and(|grant| policy.allows_scope(grant.scope))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !to_evict.is_empty() {
+                let conns_to_close: Vec<Connection> = self
+                    .active_connections
+                    .lock()
+                    .map(|mut map| {
+                        to_evict
+                            .iter()
+                            .filter_map(|eid| map.remove(eid))
+                            .flatten()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for conn in conns_to_close {
+                    conn.close(1u32.into(), b"policy_disabled");
+                }
+            }
+        }
+
+        // Fail any pending join waiters whose invite scope is no longer permitted (`invites` -> `waiters`).
+        let evicted_waiters: Vec<(PendingDecisionWaiter, String)> = {
+            let Ok(invites) = self.invites.lock() else {
+                return;
+            };
+            let Ok(mut waiters) = self.waiters.lock() else {
+                return;
+            };
+            let disallowed_ids: Vec<(String, String)> = waiters
+                .keys()
+                .filter_map(|invite_id| {
+                    let rec = invites.get(invite_id)?;
+                    (!policy.allows_scope(rec.scope)).then(|| {
+                        (
+                            invite_id.clone(),
+                            format!("scope {:?} is disallowed by device-policy.jsonc", rec.scope),
+                        )
+                    })
+                })
+                .collect();
+            disallowed_ids
+                .into_iter()
+                .filter_map(|(id, reason)| waiters.remove(&id).map(|w| (w, reason)))
+                .collect()
+        };
+        for (waiter, reason) in evicted_waiters {
+            let _ = waiter.tx.send(RemoteControlResponse::Error {
+                status: 403,
+                code: "policy_disabled".into(),
+                message: reason,
+            });
+        }
+    }
+
+    /// Reconciles active peer connections, mDNS discovery, and relay transport against the live
+    /// `device-policy.jsonc`. Automatically suspends a relay endpoint when disallowed/disabled and
+    /// brings it back online once policy recovers.
+    async fn reconcile_live_policy(self: &Arc<Self>) -> (DevicePolicy, Option<String>) {
+        let (policy, policy_error) = self.current_policy();
+        self.evict_unauthorized_sessions(&policy, policy_error.as_deref());
+
+        let relay_disallowed = self
+            .config
+            .relay_url
+            .as_deref()
+            .is_some_and(|url| Self::enforce_relay_url_allowed(&policy, url).is_err());
+        let must_drop_relay_endpoint =
+            self.config.relay_url.is_some() && (!policy.remote_pairing_enabled || relay_disallowed);
+
+        if must_drop_relay_endpoint {
+            if self.shutdown_endpoint_only().await {
+                self.suspended_by_policy.store(true, Ordering::Release);
+            }
+            return (policy, policy_error);
+        }
+
+        if self.suspended_by_policy.load(Ordering::Acquire) {
+            if let Err(err) = self.start_if_active().await {
+                warn!(%err, "failed to auto-restore policy-suspended endpoint; will retry");
+            } else {
+                self.suspended_by_policy.store(false, Ordering::Release);
+            }
+        }
+
+        let mut slot = self.endpoint_slot.lock().await;
+        if let Some(active) = slot.as_mut() {
+            reconcile_mdns_transport(active, &policy, self.config.relay_only);
+        }
+        (policy, policy_error)
+    }
+
+    fn ensure_policy_watcher(self: &Arc<Self>) {
+        if self.config.policy_path.is_none() {
+            return;
+        }
+        if let Ok(mut guard) = self.policy_watcher.lock()
+            && guard.is_none()
+        {
+            let cancel = CancellationToken::new();
+            let task = spawn_policy_watcher(Arc::clone(self), cancel.clone());
+            *guard = Some(PolicyWatcherSlot { cancel, task });
+        }
+    }
+
+    /// Atomically updates or registers a local service target in-place (local UDS only) without
+    /// dropping the active `iroh::Endpoint` or identity.
+    pub fn retarget_service(
+        &self,
+        params: RetargetServiceParams,
+    ) -> Result<RetargetServiceResult, HelperError> {
+        if params.name.is_empty() || params.name.trim() != params.name {
+            return Err(HelperError::InvalidRequest(
+                "service name must be non-empty without leading/trailing whitespace".into(),
+            ));
+        }
+        let parsed_target = parse_service_target(&params.target)?;
+        let normalized_target = parsed_target.to_target_string();
+
+        let mut guard = self
+            .services
+            .lock()
+            .map_err(|_| HelperError::Transport("services lock poisoned".into()))?;
+        if let Some(existing) = guard.get_mut(&params.name) {
+            if let Some(cap) = params.required_capability {
+                existing.required_capability = cap;
+            }
+            existing.target = parsed_target;
+            return Ok(RetargetServiceResult {
+                name: existing.name.clone(),
+                required_capability: existing.required_capability,
+                target: normalized_target,
+                created: false,
+            });
+        }
+
+        let Some(required_capability) = params.required_capability else {
+            return Err(HelperError::InvalidRequest(format!(
+                "service `{}` is not registered; provide required_capability to register it",
+                params.name
+            )));
+        };
+        let svc = RegisteredService {
+            name: params.name.clone(),
+            required_capability,
+            target: parsed_target,
+        };
+        guard.insert(params.name.clone(), svc);
+        Ok(RetargetServiceResult {
+            name: params.name,
+            required_capability,
+            target: normalized_target,
+            created: true,
+        })
     }
 
     /// Returns this helper's Ed25519 `EndpointId`.
@@ -207,7 +704,8 @@ impl HelperCore {
     /// Brings the endpoint online at daemon startup if policy permits pairing AND active trusted
     /// peers or open invites already exist on disk; stays 100% idle otherwise.
     pub async fn start_if_active(self: &Arc<Self>) -> Result<bool, HelperError> {
-        if !self.policy.remote_pairing_enabled {
+        let (policy, _) = self.current_policy();
+        if !policy.remote_pairing_enabled {
             return Ok(false);
         }
         let now = now_unix();
@@ -223,23 +721,24 @@ impl HelperCore {
         Ok(false)
     }
 
-    fn enforce_policy_enabled(&self) -> Result<(), HelperError> {
-        if !self.policy.remote_pairing_enabled {
-            let reason = self
-                .policy_error
-                .clone()
-                .unwrap_or_else(|| "remote_pairing_enabled is false".into());
+    fn enforce_policy_enabled(&self) -> Result<DevicePolicy, HelperError> {
+        let (policy, policy_error) = self.current_policy();
+        if !policy.remote_pairing_enabled {
+            let reason = policy_error.unwrap_or_else(|| "remote_pairing_enabled is false".into());
             return Err(HelperError::PolicyDisabled(reason));
         }
-        Ok(())
+        Ok(policy)
     }
 
-    fn enforce_relay_url_allowed(&self, candidate: &str) -> Result<(), HelperError> {
-        if self.policy.relay_urls.is_empty() {
+    fn enforce_relay_url_allowed(
+        policy: &DevicePolicy,
+        candidate: &str,
+    ) -> Result<(), HelperError> {
+        if policy.relay_urls.is_empty() {
             return Ok(());
         }
         let candidate_norm = normalize_relay_url(candidate)?;
-        let allowed = self.policy.relay_urls.iter().any(|allowed_url| {
+        let allowed = policy.relay_urls.iter().any(|allowed_url| {
             normalize_relay_url(allowed_url).is_ok_and(|norm| norm == candidate_norm)
         });
         if allowed {
@@ -255,13 +754,14 @@ impl HelperCore {
     ///
     /// Enforces fail-closed `device-policy.jsonc` before binding any network socket.
     pub async fn ensure_endpoint_online(self: &Arc<Self>) -> Result<Endpoint, HelperError> {
-        self.enforce_policy_enabled()?;
+        let policy = self.enforce_policy_enabled()?;
         if let Some(ref relay_url_str) = self.config.relay_url {
-            self.enforce_relay_url_allowed(relay_url_str)?;
+            Self::enforce_relay_url_allowed(&policy, relay_url_str)?;
         }
 
         let mut slot = self.endpoint_slot.lock().await;
-        if let Some(active) = slot.as_ref() {
+        if let Some(active) = slot.as_mut() {
+            reconcile_mdns_transport(active, &policy, self.config.relay_only);
             return Ok(active.endpoint.clone());
         }
 
@@ -306,12 +806,14 @@ impl HelperCore {
             .map_err(|err| HelperError::Transport(err.to_string()))?;
 
         // Opt-in LAN mDNS discovery ONLY when policy enables it (zero multicast when idle/disabled).
-        if self.policy.allow_lan_mdns
+        let mut mdns_active = false;
+        if policy.allow_lan_mdns
             && !self.config.relay_only
             && let Ok(mdns) = MdnsAddressLookup::builder().build(endpoint.id())
             && let Ok(lookup) = endpoint.address_lookup()
         {
             lookup.add(mdns);
+            mdns_active = true;
         }
 
         if self.config.relay_url.is_some()
@@ -327,6 +829,7 @@ impl HelperCore {
 
         let cancel = CancellationToken::new();
         let accept_task = spawn_accept_loop(Arc::clone(self), endpoint.clone(), cancel.clone());
+        self.suspended_by_policy.store(false, Ordering::Release);
         info!(
             eid = %self.endpoint_id().short_id(),
             relay_url = ?self.config.relay_url,
@@ -335,28 +838,54 @@ impl HelperCore {
 
         *slot = Some(ActiveEndpoint {
             endpoint: endpoint.clone(),
+            mdns_active,
             cancel,
             accept_task,
         });
+        drop(slot);
+        self.ensure_policy_watcher();
         Ok(endpoint)
     }
 
-    /// Shuts down the `iroh::Endpoint` if active, returning to zero outbound connections.
+    /// Shuts down the `iroh::Endpoint` and any live policy watcher, returning to zero outbound
+    /// connections.
     pub async fn shutdown_endpoint(&self) {
+        self.suspended_by_policy.store(false, Ordering::Release);
+        let watcher = self.policy_watcher.lock().ok().and_then(|mut g| g.take());
+        if let Some(slot) = watcher {
+            slot.cancel.cancel();
+            let _ = slot.task.await;
+        }
+        let _ = self.shutdown_endpoint_only().await;
+    }
+
+    /// Shuts down only the active `iroh::Endpoint` and active connections without cancelling a
+    /// running policy watcher (used during temporary policy suspension so recovery stays automatic).
+    async fn shutdown_endpoint_only(&self) -> bool {
         let taken = self.endpoint_slot.lock().await.take();
         if let Some(active) = taken {
             active.cancel.cancel();
             active.endpoint.close().await;
             let _ = active.accept_task.await;
             if let Ok(mut conns) = self.active_connections.lock() {
-                conns.clear();
+                for conn in std::mem::take(&mut *conns).into_values().flatten() {
+                    conn.close(1u32.into(), b"endpoint shutdown");
+                }
+            }
+            if let Ok(mut outbound) = self.outbound_connections.lock() {
+                for conn in std::mem::take(&mut *outbound) {
+                    conn.close(1u32.into(), b"endpoint shutdown");
+                }
             }
             debug!(eid = %self.endpoint_id().short_id(), "pair-helper endpoint shut down (idle)");
+            return true;
         }
+        false
     }
 
     /// Notifies the active `iroh::Endpoint` of an OS network interface or suspend/wake change.
-    pub async fn notify_network_change(&self) {
+    pub async fn notify_network_change(self: &Arc<Self>) {
+        let _ = self.reconcile_live_policy().await;
         let endpoint = self
             .endpoint_slot
             .lock()
@@ -369,7 +898,9 @@ impl HelperCore {
     }
 
     /// Returns live status summary for local UDS `status`.
-    pub async fn status(&self) -> Result<StatusResult, HelperError> {
+    pub async fn status(self: &Arc<Self>) -> Result<StatusResult, HelperError> {
+        let (policy, policy_error) = self.reconcile_live_policy().await;
+
         let now = now_unix();
         let endpoint_online = self.is_endpoint_online().await;
         let direct_addrs = self.direct_addrs().await;
@@ -404,7 +935,8 @@ impl HelperCore {
             endpoint_online,
             relay_url: self.config.relay_url.clone(),
             direct_addrs,
-            policy_enabled: self.policy.remote_pairing_enabled,
+            policy_enabled: policy.remote_pairing_enabled,
+            policy_error,
             active_peers,
             pending_invites,
         })
@@ -427,15 +959,15 @@ impl HelperCore {
         self: &Arc<Self>,
         params: OpenPairingParams,
     ) -> Result<OpenPairingResult, HelperError> {
-        self.enforce_policy_enabled()?;
-        if !self.policy.allows_scope(params.scope) {
+        let policy = self.enforce_policy_enabled()?;
+        if !policy.allows_scope(params.scope) {
             return Err(HelperError::PermissionDenied(format!(
                 "scope {:?} is disallowed by device-policy.jsonc",
                 params.scope
             )));
         }
 
-        let effective_grant_ttl = match (params.grant_ttl_secs, self.policy.max_grant_ttl_secs) {
+        let effective_grant_ttl = match (params.grant_ttl_secs, policy.max_grant_ttl_secs) {
             (Some(req), Some(max)) => Some(req.min(max)),
             (None, Some(max)) => Some(max),
             (req, None) => req,
@@ -498,7 +1030,10 @@ impl HelperCore {
         &self,
         params: ConfirmPairingParams,
     ) -> Result<PeerGrant, HelperError> {
-        self.enforce_policy_enabled()?;
+        let policy = self.enforce_policy_enabled()?;
+        if let Some(ref relay_url) = self.config.relay_url {
+            Self::enforce_relay_url_allowed(&policy, relay_url)?;
+        }
         let now = now_unix();
 
         // Hold `invites` across waiter removal (lock order: `invites` -> `waiters`) to eliminate
@@ -508,13 +1043,33 @@ impl HelperCore {
                 .invites
                 .lock()
                 .map_err(|_| HelperError::Transport("invites lock poisoned".into()))?;
-            let grant =
+            if let Some(rec) = invites.get(&params.invite_id)
+                && !policy.allows_scope(rec.scope)
+            {
+                let reason = format!("scope {:?} is disallowed by device-policy.jsonc", rec.scope);
+                let disallowed_waiter = self
+                    .waiters
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(&params.invite_id));
+                drop(invites);
+                if let Some(w) = disallowed_waiter {
+                    let _ = w.tx.send(RemoteControlResponse::Error {
+                        status: 403,
+                        code: "policy_disabled".into(),
+                        message: reason.clone(),
+                    });
+                }
+                return Err(HelperError::PermissionDenied(reason));
+            }
+            let mut grant =
                 invites.confirm_local(&params.invite_id, &params.peer_eid, &params.sas, now)?;
-            if !self.policy.allows_scope(grant.scope) {
-                return Err(HelperError::PermissionDenied(format!(
-                    "scope {:?} is disallowed by device-policy.jsonc",
-                    grant.scope
-                )));
+            if let Some(max_ttl) = policy.max_grant_ttl_secs {
+                let cap = now.saturating_add(max_ttl);
+                grant.expires_at_unix = Some(match grant.expires_at_unix {
+                    Some(existing) => existing.min(cap),
+                    None => cap,
+                });
             }
             let waiter = self
                 .waiters
@@ -596,7 +1151,7 @@ impl HelperCore {
         self: &Arc<Self>,
         params: JoinParams,
     ) -> Result<JoinResult, HelperError> {
-        self.enforce_policy_enabled()?;
+        let policy = self.enforce_policy_enabled()?;
 
         let invite = if params.invite.trim().starts_with("http://")
             || params.invite.trim().starts_with("https://")
@@ -606,7 +1161,7 @@ impl HelperCore {
             PairInvite::decode(&params.invite)?
         };
 
-        if !self.policy.allows_scope(invite.scope) {
+        if !policy.allows_scope(invite.scope) {
             return Err(HelperError::PermissionDenied(format!(
                 "invite scope {:?} is disallowed by device-policy.jsonc",
                 invite.scope
@@ -617,7 +1172,7 @@ impl HelperCore {
             .relay_url
             .as_deref()
             .unwrap_or(invite.relay_url.as_str());
-        self.enforce_relay_url_allowed(effective_relay)?;
+        Self::enforce_relay_url_allowed(&policy, effective_relay)?;
 
         let now = now_unix();
         if invite.is_expired(now) {
@@ -871,7 +1426,15 @@ impl HelperCore {
             )));
         }
 
+        self.track_outbound_connection(conn.clone());
         Ok((conn, send, recv))
+    }
+
+    fn track_outbound_connection(&self, conn: Connection) {
+        if let Ok(mut list) = self.outbound_connections.lock() {
+            list.retain(|c| c.close_reason().is_none());
+            list.push(conn);
+        }
     }
 
     async fn maybe_shutdown_if_idle(&self) {
@@ -886,13 +1449,44 @@ impl HelperCore {
         }
     }
 
-    fn lookup_active_authorized_grant(&self, remote_eid: &EndpointId) -> Option<PeerGrant> {
-        if !self.policy.remote_pairing_enabled {
-            return None;
+    fn enforce_inbound_policy(&self) -> Result<DevicePolicy, (&'static str, String)> {
+        let (policy, policy_error) = self.current_policy();
+        if !policy.remote_pairing_enabled {
+            return Err((
+                "policy_disabled",
+                policy_error.unwrap_or_else(|| "remote pairing disabled by device policy".into()),
+            ));
         }
+        if let Some(ref relay_url) = self.config.relay_url
+            && let Err(err) = Self::enforce_relay_url_allowed(&policy, relay_url)
+        {
+            return Err(("policy_disabled", err.to_string()));
+        }
+        Ok(policy)
+    }
+
+    fn authorize_inbound_grant(
+        &self,
+        remote_eid: &EndpointId,
+    ) -> Result<PeerGrant, (&'static str, String)> {
+        let policy = self.enforce_inbound_policy()?;
         let now = now_unix();
-        let grant = self.peers.lock().ok()?.get_active(remote_eid, now)?.clone();
-        self.policy.allows_scope(grant.scope).then_some(grant)
+        let grant = self
+            .peers
+            .lock()
+            .ok()
+            .and_then(|peers| peers.get_active(remote_eid, now).cloned())
+            .ok_or_else(|| ("permission_denied", "peer not authorized".to_string()))?;
+        if !policy.allows_scope(grant.scope) {
+            return Err((
+                "policy_disabled",
+                format!(
+                    "scope {:?} is disallowed by device-policy.jsonc",
+                    grant.scope
+                ),
+            ));
+        }
+        Ok(grant)
     }
 
     fn track_connection(self: &Arc<Self>, peer_eid: EndpointId, conn: Connection) -> ConnGuard {
@@ -932,6 +1526,40 @@ impl Drop for ConnGuard {
     }
 }
 
+fn reconcile_mdns_transport(active: &mut ActiveEndpoint, policy: &DevicePolicy, relay_only: bool) {
+    let want_mdns = policy.remote_pairing_enabled && policy.allow_lan_mdns && !relay_only;
+    if active.mdns_active && !want_mdns {
+        if let Ok(lookup) = active.endpoint.address_lookup() {
+            lookup.clear();
+        }
+        active.mdns_active = false;
+    } else if !active.mdns_active
+        && want_mdns
+        && let Ok(mdns) = MdnsAddressLookup::builder().build(active.endpoint.id())
+        && let Ok(lookup) = active.endpoint.address_lookup()
+    {
+        lookup.add(mdns);
+        active.mdns_active = true;
+    }
+}
+
+fn spawn_policy_watcher(core: Arc<HelperCore>, cancel: CancellationToken) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(POLICY_WATCH_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate first tick so startup does not duplicate work.
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                _ = ticker.tick() => {
+                    let _ = core.reconcile_live_policy().await;
+                }
+            }
+        }
+    })
+}
+
 fn spawn_accept_loop(
     core: Arc<HelperCore>,
     endpoint: Endpoint,
@@ -962,13 +1590,8 @@ fn spawn_accept_loop(
 }
 
 async fn handle_incoming_connection(core: Arc<HelperCore>, conn: Connection) {
-    if !core.policy.remote_pairing_enabled {
-        conn.close(1u32.into(), b"policy disabled");
-        return;
-    }
     let alpn = conn.alpn().to_vec();
     let remote_eid = EndpointId::from_iroh(conn.remote_id());
-    let _guard = core.track_connection(remote_eid, conn.clone());
 
     if alpn == ALPN_PAIR_CONTROL {
         handle_control_connection(core, conn, remote_eid).await;
@@ -1012,7 +1635,8 @@ async fn handle_control_connection(
                 "pairing confirmation is strictly local-only",
             )
             .await;
-            conn.closed().await;
+            let _ = tokio::time::timeout(REJECT_CLOSE_GRACE, conn.closed()).await;
+            conn.close(1u32.into(), b"permission_denied");
         }
         RemoteControlRequest::Join {
             join_token_hex,
@@ -1060,17 +1684,15 @@ async fn handle_remote_join(
     peer_label: Option<String>,
     wait_for_decision: bool,
 ) {
-    if !core.policy.remote_pairing_enabled {
-        send_control_error(
-            &mut send,
-            403,
-            "policy_disabled",
-            "remote pairing disabled by device policy",
-        )
-        .await;
-        conn.closed().await;
-        return;
-    }
+    let policy = match core.enforce_inbound_policy() {
+        Ok(policy) => policy,
+        Err((err_code, reason)) => {
+            send_control_error(&mut send, 403, err_code, reason).await;
+            let _ = tokio::time::timeout(REJECT_CLOSE_GRACE, conn.closed()).await;
+            conn.close(1u32.into(), err_code.as_bytes());
+            return;
+        }
+    };
 
     let Some(token_bytes): Option<[u8; 32]> = HEXLOWER
         .decode(join_token_hex.trim().to_ascii_lowercase().as_bytes())
@@ -1097,6 +1719,7 @@ async fn handle_remote_join(
 
     let reservation = reserve_and_register_waiter(
         &core,
+        &policy,
         &token_bytes,
         remote_eid,
         sas.digits(),
@@ -1106,14 +1729,21 @@ async fn handle_remote_join(
 
     let (invite_id, outcome, waiter_rx) = match reservation {
         Ok(tuple) => tuple,
-        Err(err) => {
+        Err(ReserveReject::Policy(reason)) => {
+            send_control_error(&mut send, 403, "policy_disabled", reason).await;
+            let _ = tokio::time::timeout(REJECT_CLOSE_GRACE, conn.closed()).await;
+            conn.close(1u32.into(), b"policy_disabled");
+            return;
+        }
+        Err(ReserveReject::Pending(err)) => {
             let status = match err {
                 pair_core::pending::PendingError::InviteAlreadyUsed => 409,
                 pair_core::pending::PendingError::InviteExpired => 410,
                 _ => 403,
             };
             send_control_error(&mut send, status, "join_rejected", err.to_string()).await;
-            conn.closed().await;
+            let _ = tokio::time::timeout(REJECT_CLOSE_GRACE, conn.closed()).await;
+            conn.close(1u32.into(), b"join_rejected");
             return;
         }
     };
@@ -1131,35 +1761,45 @@ async fn handle_remote_join(
     }
 
     if let Some((waiter_id, rx)) = waiter_rx {
-        tokio::select! {
-            _ = conn.closed() => {
-                cleanup_waiter(&core, &invite_id, waiter_id);
-                return;
-            }
-            res = tokio::time::timeout(JOIN_CONFIRM_TIMEOUT, rx) => {
-                cleanup_waiter(&core, &invite_id, waiter_id);
-                match res {
-                    Ok(Ok(decision)) => {
-                        let _ = write_json_line(&mut send, &decision).await;
-                    }
-                    _ => {
-                        let _ = write_json_line(
-                            &mut send,
-                            &RemoteControlResponse::JoinDecision {
-                                invite_id,
-                                approved: false,
-                                scope: None,
-                                reason: Some("confirmation timed out".into()),
-                            },
-                        )
-                        .await;
-                    }
+        await_and_send_join_decision(&core, &conn, &mut send, invite_id, waiter_id, rx).await;
+    }
+    let _ = send.finish();
+    let _ = tokio::time::timeout(REJECT_CLOSE_GRACE, conn.closed()).await;
+}
+
+async fn await_and_send_join_decision(
+    core: &HelperCore,
+    conn: &Connection,
+    send: &mut iroh::endpoint::SendStream,
+    invite_id: String,
+    waiter_id: u64,
+    rx: oneshot::Receiver<RemoteControlResponse>,
+) {
+    tokio::select! {
+        _ = conn.closed() => {
+            cleanup_waiter(core, &invite_id, waiter_id);
+        }
+        res = tokio::time::timeout(JOIN_CONFIRM_TIMEOUT, rx) => {
+            cleanup_waiter(core, &invite_id, waiter_id);
+            match res {
+                Ok(Ok(decision)) => {
+                    let _ = write_json_line(send, &decision).await;
+                }
+                _ => {
+                    let _ = write_json_line(
+                        send,
+                        &RemoteControlResponse::JoinDecision {
+                            invite_id,
+                            approved: false,
+                            scope: None,
+                            reason: Some("confirmation timed out".into()),
+                        },
+                    )
+                    .await;
                 }
             }
         }
     }
-    let _ = send.finish();
-    conn.closed().await;
 }
 
 type WaiterRegistration = (
@@ -1168,21 +1808,38 @@ type WaiterRegistration = (
     Option<(u64, oneshot::Receiver<RemoteControlResponse>)>,
 );
 
+enum ReserveReject {
+    Policy(String),
+    Pending(pair_core::pending::PendingError),
+}
+
 /// Reserves the invite and registers the decision waiter while holding `core.invites`
 /// (preserving lock order `invites` -> `waiters`) to prevent missed-wakeup races.
 fn reserve_and_register_waiter(
     core: &HelperCore,
+    policy: &DevicePolicy,
     token_bytes: &[u8; 32],
     remote_eid: EndpointId,
     sas_digits: String,
     peer_label: Option<String>,
     wait_for_decision: bool,
-) -> Result<WaiterRegistration, pair_core::pending::PendingError> {
+) -> Result<WaiterRegistration, ReserveReject> {
     let mut invites = core.invites.lock().map_err(|_| {
-        pair_core::pending::PendingError::ConfirmationMismatch("invites lock poisoned".into())
+        ReserveReject::Pending(pair_core::pending::PendingError::ConfirmationMismatch(
+            "invites lock poisoned".into(),
+        ))
     })?;
-    let (invite_id, outcome) =
-        invites.reserve_by_token(token_bytes, remote_eid, sas_digits, peer_label, now_unix())?;
+    if let Some(rec) = invites.find_by_token(token_bytes)
+        && !policy.allows_scope(rec.scope)
+    {
+        return Err(ReserveReject::Policy(format!(
+            "scope {:?} is disallowed by device-policy.jsonc",
+            rec.scope
+        )));
+    }
+    let (invite_id, outcome) = invites
+        .reserve_by_token(token_bytes, remote_eid, sas_digits, peer_label, now_unix())
+        .map_err(ReserveReject::Pending)?;
     let rx = if wait_for_decision {
         let waiter_id = core.next_waiter_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -1208,35 +1865,40 @@ fn cleanup_waiter(core: &HelperCore, invite_id: &str, waiter_id: u64) {
 }
 
 async fn handle_baro_connection(core: Arc<HelperCore>, conn: Connection, remote_eid: EndpointId) {
-    if core.lookup_active_authorized_grant(&remote_eid).is_none() {
-        if let Ok((mut send, _recv)) = conn.accept_bi().await {
+    if let Err((err_code, msg)) = core.authorize_inbound_grant(&remote_eid) {
+        if let Ok(Ok((mut send, _recv))) =
+            tokio::time::timeout(REJECT_ACCEPT_TIMEOUT, conn.accept_bi()).await
+        {
             let _ = write_json_line(
                 &mut send,
                 &BaroFrameResponse {
                     ok: false,
                     status: 403,
                     payload: None,
-                    error: Some("permission_denied: peer not authorized".into()),
+                    error: Some(format!("{err_code}: {msg}")),
                 },
             )
             .await;
             let _ = send.finish();
-            let _ = tokio::time::timeout(Duration::from_millis(250), send.stopped()).await;
+            let _ = tokio::time::timeout(REJECT_CLOSE_GRACE, conn.closed()).await;
         }
-        conn.close(1u32.into(), b"unauthorized");
+        conn.close(1u32.into(), err_code.as_bytes());
         return;
     }
 
+    let _guard = core.track_connection(remote_eid, conn.clone());
     while let Ok((send, recv)) = conn.accept_bi().await {
         let stream_core = Arc::clone(&core);
+        let stream_conn = conn.clone();
         tokio::spawn(async move {
-            handle_baro_stream(stream_core, remote_eid, send, recv).await;
+            handle_baro_stream(stream_core, stream_conn, remote_eid, send, recv).await;
         });
     }
 }
 
 async fn handle_baro_stream(
     core: Arc<HelperCore>,
+    conn: Connection,
     remote_eid: EndpointId,
     mut send: iroh::endpoint::SendStream,
     mut recv: iroh::endpoint::RecvStream,
@@ -1260,19 +1922,24 @@ async fn handle_baro_stream(
         }
     };
 
-    let Some(grant) = core.lookup_active_authorized_grant(&remote_eid) else {
-        let _ = write_json_line(
-            &mut send,
-            &BaroFrameResponse {
-                ok: false,
-                status: 403,
-                payload: None,
-                error: Some("permission_denied: peer grant inactive or revoked".into()),
-            },
-        )
-        .await;
-        let _ = send.finish();
-        return;
+    let grant = match core.authorize_inbound_grant(&remote_eid) {
+        Ok(grant) => grant,
+        Err((err_code, msg)) => {
+            let _ = write_json_line(
+                &mut send,
+                &BaroFrameResponse {
+                    ok: false,
+                    status: 403,
+                    payload: None,
+                    error: Some(format!("{err_code}: {msg}")),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            let _ = tokio::time::timeout(REJECT_CLOSE_GRACE, conn.closed()).await;
+            conn.close(1u32.into(), err_code.as_bytes());
+            return;
+        }
     };
 
     let required = match req.op.as_str() {
@@ -1316,25 +1983,30 @@ async fn handle_baro_stream(
 }
 
 async fn handle_tunnel_connection(core: Arc<HelperCore>, conn: Connection, remote_eid: EndpointId) {
-    if core.lookup_active_authorized_grant(&remote_eid).is_none() {
-        if let Ok((mut send, _recv)) = conn.accept_bi().await {
-            send_tunnel_error(&mut send, 403, "permission_denied: peer not authorized").await;
-            let _ = tokio::time::timeout(Duration::from_millis(250), send.stopped()).await;
+    if let Err((err_code, msg)) = core.authorize_inbound_grant(&remote_eid) {
+        if let Ok(Ok((mut send, _recv))) =
+            tokio::time::timeout(REJECT_ACCEPT_TIMEOUT, conn.accept_bi()).await
+        {
+            send_tunnel_error(&mut send, 403, format!("{err_code}: {msg}")).await;
+            let _ = tokio::time::timeout(REJECT_CLOSE_GRACE, conn.closed()).await;
         }
-        conn.close(1u32.into(), b"unauthorized");
+        conn.close(1u32.into(), err_code.as_bytes());
         return;
     }
 
+    let _guard = core.track_connection(remote_eid, conn.clone());
     while let Ok((send, recv)) = conn.accept_bi().await {
         let stream_core = Arc::clone(&core);
+        let stream_conn = conn.clone();
         tokio::spawn(async move {
-            handle_tunnel_stream(stream_core, remote_eid, send, recv).await;
+            handle_tunnel_stream(stream_core, stream_conn, remote_eid, send, recv).await;
         });
     }
 }
 
 async fn handle_tunnel_stream(
     core: Arc<HelperCore>,
+    conn: Connection,
     remote_eid: EndpointId,
     mut send: iroh::endpoint::SendStream,
     mut recv: iroh::endpoint::RecvStream,
@@ -1347,18 +2019,24 @@ async fn handle_tunnel_stream(
         }
     };
 
-    let Some(active_grant) = core.lookup_active_authorized_grant(&remote_eid) else {
-        send_tunnel_error(&mut send, 403, "permission_denied: peer not authorized").await;
-        return;
+    let active_grant = match core.authorize_inbound_grant(&remote_eid) {
+        Ok(grant) => grant,
+        Err((err_code, msg)) => {
+            send_tunnel_error(&mut send, 403, format!("{err_code}: {msg}")).await;
+            let _ = tokio::time::timeout(REJECT_CLOSE_GRACE, conn.closed()).await;
+            conn.close(1u32.into(), err_code.as_bytes());
+            return;
+        }
     };
 
-    let Some(service) = core
-        .config
-        .services
-        .iter()
-        .find(|s| s.name == open_req.service)
-        .cloned()
-    else {
+    let service = {
+        let Ok(guard) = core.services.lock() else {
+            send_tunnel_error(&mut send, 500, "services lock poisoned").await;
+            return;
+        };
+        guard.get(&open_req.service).cloned()
+    };
+    let Some(service) = service else {
         send_tunnel_error(
             &mut send,
             404,
@@ -1401,67 +2079,123 @@ async fn send_tunnel_error(
     let _ = send.finish();
 }
 
+#[cfg(unix)]
+fn verify_unix_socket_connect_target(path: &Path) -> Result<(), (u16, String)> {
+    use std::os::unix::fs::FileTypeExt;
+    if !path.is_absolute() {
+        return Err((
+            403,
+            format!(
+                "permission_denied: unix target {} must be an absolute path",
+                path.display()
+            ),
+        ));
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|err| {
+        (
+            502,
+            format!("failed to stat local uds {}: {err}", path.display()),
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err((
+            403,
+            format!(
+                "permission_denied: refusing to connect to symlink uds {}",
+                path.display()
+            ),
+        ));
+    }
+    if !meta.file_type().is_socket() {
+        return Err((
+            403,
+            format!(
+                "permission_denied: local uds target {} is not a unix socket",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 async fn splice_local_service(
     target: LocalServiceTarget,
     mut send: iroh::endpoint::SendStream,
     recv: iroh::endpoint::RecvStream,
 ) {
     match target {
-        LocalServiceTarget::LoopbackTcp(addr) => match TcpStream::connect(addr).await {
-            Ok(mut local_tcp) => {
-                if write_json_line(
-                    &mut send,
-                    &TunnelOpenResponse {
-                        ok: true,
-                        status: 200,
-                        error: None,
-                    },
-                )
-                .await
-                .is_err()
-                {
-                    return;
-                }
-                let mut quic_duplex = tokio::io::join(recv, send);
-                let _ = tokio::io::copy_bidirectional(&mut quic_duplex, &mut local_tcp).await;
-            }
-            Err(err) => {
+        LocalServiceTarget::LoopbackTcp(addr) => {
+            if !addr.ip().is_loopback() {
                 send_tunnel_error(
                     &mut send,
-                    502,
-                    format!("failed to connect local target {addr}: {err}"),
+                    403,
+                    format!("permission_denied: non-loopback target {addr}"),
                 )
                 .await;
+                return;
             }
-        },
+            match TcpStream::connect(addr).await {
+                Ok(mut local_tcp) => {
+                    if write_json_line(
+                        &mut send,
+                        &TunnelOpenResponse {
+                            ok: true,
+                            status: 200,
+                            error: None,
+                        },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return;
+                    }
+                    let mut quic_duplex = tokio::io::join(recv, send);
+                    let _ = tokio::io::copy_bidirectional(&mut quic_duplex, &mut local_tcp).await;
+                }
+                Err(err) => {
+                    send_tunnel_error(
+                        &mut send,
+                        502,
+                        format!("failed to connect local target {addr}: {err}"),
+                    )
+                    .await;
+                }
+            }
+        }
         #[cfg(unix)]
-        LocalServiceTarget::UnixSocket(path) => match UnixStream::connect(&path).await {
-            Ok(mut local_uds) => {
-                if write_json_line(
-                    &mut send,
-                    &TunnelOpenResponse {
-                        ok: true,
-                        status: 200,
-                        error: None,
-                    },
-                )
-                .await
-                .is_err()
-                {
-                    return;
+        LocalServiceTarget::UnixSocket(path) => {
+            if let Err((status, msg)) = verify_unix_socket_connect_target(&path) {
+                send_tunnel_error(&mut send, status, msg).await;
+                return;
+            }
+            match UnixStream::connect(&path).await {
+                Ok(mut local_uds) => {
+                    if write_json_line(
+                        &mut send,
+                        &TunnelOpenResponse {
+                            ok: true,
+                            status: 200,
+                            error: None,
+                        },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return;
+                    }
+                    let mut quic_duplex = tokio::io::join(recv, send);
+                    let _ = tokio::io::copy_bidirectional(&mut quic_duplex, &mut local_uds).await;
                 }
-                let mut quic_duplex = tokio::io::join(recv, send);
-                let _ = tokio::io::copy_bidirectional(&mut quic_duplex, &mut local_uds).await;
+                Err(err) => {
+                    send_tunnel_error(
+                        &mut send,
+                        502,
+                        format!("failed to connect local uds {}: {err}", path.display()),
+                    )
+                    .await;
+                }
             }
-            Err(err) => {
-                send_tunnel_error(
-                    &mut send,
-                    502,
-                    format!("failed to connect local uds {}: {err}", path.display()),
-                )
-                .await;
-            }
-        },
+        }
     }
 }
 

@@ -3,6 +3,7 @@
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Parser;
 use data_encoding::BASE64;
@@ -73,7 +74,16 @@ struct Args {
     /// Emit a single JSON readiness line on stdout once listening.
     #[arg(long)]
     print_ready_json: bool,
-    /// ACME hostname for Let's Encrypt `TLS-ALPN-01` (used when `--dev-localhost` is false).
+    /// PEM-encoded TLS certificate chain path (periodically reloaded; recommended for production).
+    #[arg(long, requires = "tls_key_pem", conflicts_with_all = ["dev_localhost", "acme_hostname"])]
+    tls_cert_pem: Option<PathBuf>,
+    /// PEM-encoded TLS private key path (periodically reloaded; requires `--tls-cert-pem`).
+    #[arg(long, requires = "tls_cert_pem", conflicts_with_all = ["dev_localhost", "acme_hostname"])]
+    tls_key_pem: Option<PathBuf>,
+    /// Reload interval in seconds for `--tls-cert-pem` / `--tls-key-pem` (default: 3600).
+    #[arg(long, default_value_t = 3600)]
+    tls_reload_secs: u64,
+    /// ACME hostname for built-in Let's Encrypt `TLS-ALPN-01` (used when neither `--dev-localhost` nor `--tls-cert-pem` is set).
     #[arg(long)]
     acme_hostname: Option<String>,
     /// ACME contact email.
@@ -104,6 +114,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
+    // Register SIGTERM before spawning listeners or printing readiness so early systemd stops are graceful.
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
     let mut keyring = TokenKeyring::new();
     for entry in &args.token_keys {
         let Some((kid, hex)) = entry.split_once(':') else {
@@ -119,13 +133,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let tls_mode = if args.dev_localhost {
         RelayTlsMode::DevLocalhost
+    } else if let (Some(cert_path), Some(key_path)) = (args.tls_cert_pem, args.tls_key_pem) {
+        RelayTlsMode::ReloadingPem {
+            cert_path,
+            key_path,
+            reload_interval: Duration::from_secs(args.tls_reload_secs.max(1)),
+        }
     } else {
         let hostname = args
             .acme_hostname
-            .ok_or("--acme-hostname is required unless --dev-localhost is set")?;
+            .ok_or("--tls-cert-pem/--tls-key-pem or --acme-hostname is required unless --dev-localhost is set")?;
         let contact_email = args
             .acme_email
-            .ok_or("--acme-email is required unless --dev-localhost is set")?;
+            .ok_or("--acme-email is required when using --acme-hostname")?;
         let cache_dir = args
             .acme_cache_dir
             .unwrap_or_else(|| PathBuf::from("/var/lib/pair-relay/acme"));
@@ -181,7 +201,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", serde_json::to_string(&banner)?);
     }
 
+    #[cfg(unix)]
+    wait_for_shutdown_signal(&mut sigterm).await?;
+    #[cfg(not(unix))]
     tokio::signal::ctrl_c().await?;
+
     server.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn wait_for_shutdown_signal(
+    sigterm: &mut tokio::signal::unix::Signal,
+) -> Result<(), Box<dyn std::error::Error>> {
+    tokio::select! {
+        res = tokio::signal::ctrl_c() => {
+            res?;
+        }
+        _ = sigterm.recv() => {}
+    }
     Ok(())
 }

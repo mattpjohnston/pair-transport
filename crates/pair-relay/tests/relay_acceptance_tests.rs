@@ -6,6 +6,8 @@
     reason = "end-to-end integration test sequences use expect and span multi-step flows"
 )]
 
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -18,7 +20,7 @@ use pair_core::identity::IdentityKeypair;
 use pair_core::pq::{classical_only_provider_for_testing, strict_pq_provider};
 use pair_core::token::{TokenKeyring, TokenSigner, TokenTier};
 use pair_relay::budget::{BudgetConfig, BudgetStage};
-use pair_relay::{PairRelayConfig, PairRelayServer};
+use pair_relay::{PairRelayConfig, PairRelayServer, RelayTlsMode};
 
 const TEST_ALPN: &[u8] = b"pair-relay-test/1";
 
@@ -381,4 +383,94 @@ async fn test4_relay_hard_rejects_classical_only_x25519_client() {
 
     pq_ep.close().await;
     relay.shutdown().await.expect("shutdown");
+}
+
+/// Regression test: `RelayTlsMode::ReloadingPem` (used in production with external certbot PEMs)
+/// enforces strict `X25519MLKEM768` on both HTTPS `/relay` and QUIC QAD while hard-rejecting
+/// classical-only `X25519` clients.
+#[tokio::test]
+async fn reloading_pem_mode_enforces_strict_pq_and_rejects_classical() {
+    let (signer, keyring) = make_token_infra();
+    let kp = IdentityKeypair::generate().expect("suffix");
+    let dir = std::env::temp_dir().join(format!(
+        "pr-pem-{}",
+        data_encoding::HEXLOWER.encode(&kp.endpoint_id().as_bytes()[..4])
+    ));
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .expect("generate self-signed cert");
+    let cert_der = cert.cert.der().clone();
+    let cert_pem_path = dir.join("fullchain.pem");
+    let key_pem_path = dir.join("privkey.pem");
+    fs::write(&cert_pem_path, cert.cert.pem()).expect("write cert pem");
+    fs::write(&key_pem_path, cert.signing_key.serialize_pem()).expect("write key pem");
+
+    // Pick a free loopback TCP port for explicit `relay_urls`.
+    let probe = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).expect("probe bind");
+    let https_addr = probe.local_addr().expect("probe addr");
+    drop(probe);
+
+    let mut cfg = PairRelayConfig::dev_localhost(keyring);
+    cfg.https_bind_addr = https_addr;
+    cfg.relay_urls = vec![format!("https://localhost:{}/", https_addr.port())];
+    cfg.tls_mode = RelayTlsMode::ReloadingPem {
+        cert_path: cert_pem_path,
+        key_path: key_pem_path,
+        reload_interval: Duration::from_secs(60),
+    };
+
+    let relay = PairRelayServer::spawn(cfg).await.expect("spawn pem relay");
+
+    let client_kp = IdentityKeypair::generate().expect("client");
+    let token = signer
+        .mint(
+            client_kp.endpoint_id(),
+            "local",
+            2_000_000_000,
+            TokenTier::Bootstrap,
+            512,
+        )
+        .expect("mint");
+
+    // Classical-only X25519 client MUST fail TLS handshake against ReloadingPem relay!
+    let mut relay_cfg = RelayConfig::new(relay.relay_url().clone(), None);
+    relay_cfg = relay_cfg.with_auth_token(token.clone());
+    let classical_ep = Endpoint::builder(presets::Empty)
+        .secret_key(client_kp.to_iroh_secret_key())
+        .crypto_provider(classical_only_provider_for_testing())
+        .clear_ip_transports()
+        .relay_mode(RelayMode::Custom(RelayMap::from_iter([relay_cfg.clone()])))
+        .min_relay_protocol_version(RelayProtocolVersion::V3)
+        .ca_tls_config(CaTlsConfig::custom_roots([cert_der.clone()]))
+        .bind()
+        .await
+        .expect("bind classical");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(900), classical_ep.online())
+            .await
+            .is_err(),
+        "classical-only X25519 client must be rejected by ReloadingPem pair-relay"
+    );
+    classical_ep.close().await;
+
+    // Strict PQ client connects cleanly!
+    let pq_ep = Endpoint::builder(presets::Empty)
+        .secret_key(client_kp.to_iroh_secret_key())
+        .crypto_provider(strict_pq_provider())
+        .clear_ip_transports()
+        .relay_mode(RelayMode::Custom(RelayMap::from_iter([relay_cfg])))
+        .min_relay_protocol_version(RelayProtocolVersion::V3)
+        .ca_tls_config(CaTlsConfig::custom_roots([cert_der]))
+        .bind()
+        .await
+        .expect("bind pq");
+    tokio::time::timeout(Duration::from_secs(5), pq_ep.online())
+        .await
+        .expect("strict PQ client connects to ReloadingPem pair-relay");
+
+    pq_ep.close().await;
+    relay.shutdown().await.expect("shutdown");
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -14,7 +14,7 @@ use iroh_base::RelayUrl;
 use iroh_relay::http::ProtocolVersion;
 use iroh_relay::server::{
     AcmeConfig, CertConfig, ClientRateLimit, QuicConfig, RelayConfig, RelayMetrics, RelayUrls,
-    Server, ServerConfig, TlsConfig,
+    Server, ServerConfig, TlsConfig, reloading_resolver,
 };
 use pair_core::identity::EndpointId;
 use pair_core::pq::{strict_pq_provider, verify_strict_pq_provider};
@@ -71,7 +71,19 @@ pub enum RelayTlsMode {
         certs: Vec<CertificateDer<'static>>,
         private_key_pkcs8: Vec<u8>,
     },
+    /// PEM certificate chain and private key reloaded periodically from disk while enforcing
+    /// strict `X25519MLKEM768` TLS 1.3 for both HTTPS `/relay` and QUIC QAD.
+    ReloadingPem {
+        cert_path: PathBuf,
+        key_path: PathBuf,
+        reload_interval: Duration,
+    },
     /// Built-in Let's Encrypt ACME using `TLS-ALPN-01` on TCP 443.
+    ///
+    /// Note: `iroh-relay 1.7.0` reuses the server `CryptoProvider` for its outbound ACME client;
+    /// because `strict_pq_provider()` pins `X25519MLKEM768` exclusively, prefer external ACME
+    /// (e.g. `certbot`) with [`RelayTlsMode::ReloadingPem`] in production until the ACME endpoint
+    /// negotiates `X25519MLKEM768`.
     LetsEncrypt {
         hostname: String,
         contact_email: String,
@@ -185,7 +197,7 @@ impl PairRelayServer {
             resolve_relay_urls(&config.relay_urls, &config.tls_mode, https_addr.port())?;
 
         let (cert_config, quic_server_config, dev_cert_der) =
-            build_tls_artifacts(config.tls_mode, &pq_provider)?;
+            build_tls_artifacts(config.tls_mode, &pq_provider).await?;
 
         let budget = Arc::new(BudgetTracker::new(config.budget));
         let mut access = PairAccessControl::new(
@@ -450,10 +462,11 @@ fn resolve_relay_urls(
                     vec![format!("https://{hostname}:{https_port}/")]
                 }
             }
-            RelayTlsMode::ManualDer { .. } => {
+            RelayTlsMode::ManualDer { .. } | RelayTlsMode::ReloadingPem { .. } => {
                 return Err(RelayError::InvalidRelayUrl {
                     url: String::new(),
-                    reason: "explicit relay_urls required when using ManualDer TLS".into(),
+                    reason: "explicit relay_urls required when using ManualDer or ReloadingPem TLS"
+                        .into(),
                 });
             }
         }
@@ -484,7 +497,7 @@ fn resolve_relay_urls(
     Ok((primary_relay_url, relay_urls))
 }
 
-fn build_tls_artifacts(
+async fn build_tls_artifacts(
     tls_mode: RelayTlsMode,
     pq_provider: &Arc<rustls::crypto::CryptoProvider>,
 ) -> Result<
@@ -519,6 +532,22 @@ fn build_tls_artifacts(
             let quic_cfg = server_config.clone();
             Ok((CertConfig::Manual { server_config }, Some(quic_cfg), None))
         }
+        RelayTlsMode::ReloadingPem {
+            cert_path,
+            key_path,
+            reload_interval,
+        } => {
+            let resolver = reloading_resolver(pq_provider, cert_path, key_path, reload_interval)
+                .await
+                .map_err(|err| RelayError::Tls(err.to_string()))?;
+            let server_config = rustls::ServerConfig::builder_with_provider(pq_provider.clone())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(|err| RelayError::Tls(err.to_string()))?
+                .with_no_client_auth()
+                .with_cert_resolver(resolver);
+            let quic_cfg = server_config.clone();
+            Ok((CertConfig::Manual { server_config }, Some(quic_cfg), None))
+        }
         RelayTlsMode::LetsEncrypt {
             hostname,
             contact_email,
@@ -530,9 +559,13 @@ fn build_tls_artifacts(
                     .with_protocol_versions(&[&rustls::version::TLS13])
                     .map_err(|err| RelayError::Tls(err.to_string()))?
                     .with_no_client_auth();
+            let trimmed_email = contact_email.trim();
+            let normalized_email = trimmed_email
+                .strip_prefix("mailto:")
+                .unwrap_or(trimmed_email);
             let acme = AcmeConfig::letsencrypt(is_production)
                 .domains(vec![hostname])
-                .contact(vec![format!("mailto:{contact_email}")])
+                .contact(vec![format!("mailto:{normalized_email}")])
                 .cache_path(cache_dir);
             Ok((
                 CertConfig::LetsEncrypt {

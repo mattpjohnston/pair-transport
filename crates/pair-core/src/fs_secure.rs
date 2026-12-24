@@ -33,6 +33,12 @@ pub enum SecureFsError {
     },
 }
 
+/// Reads a local secret file without following symlinks, verifying on the opened file descriptor
+/// that it is a regular file with strict owner-only permissions (`mode & 0o077 == 0` on Unix).
+pub fn read_secret_file_0600(path: &Path) -> Result<Vec<u8>, SecureFsError> {
+    read_verified_bytes(path, true)
+}
+
 /// Opens `path` without following symlinks and verifies regular-file type and permissions on the
 /// opened file descriptor (`fstat`), closing TOCTOU windows.
 ///

@@ -48,6 +48,7 @@ type Status struct {
 	RelayURL       *string         `json:"relay_url"`
 	DirectAddrs    []string        `json:"direct_addrs"`
 	PolicyEnabled  bool            `json:"policy_enabled"`
+	PolicyError    string          `json:"policy_error,omitempty"`
 	ActivePeers    []string        `json:"active_peers"`
 	PendingInvites []PendingInvite `json:"pending_invites"`
 }
@@ -111,6 +112,25 @@ type JoinResponse struct {
 	Reason          *string `json:"reason"`
 }
 
+// RetargetServiceRequest updates or registers a local service target in-place over local UDS.
+type RetargetServiceRequest struct {
+	Name               string `json:"name"`
+	Target             string `json:"target"`
+	RequiredCapability string `json:"required_capability,omitempty"`
+}
+
+// RetargetServiceResponse reports the updated local service binding.
+type RetargetServiceResponse struct {
+	Name               string `json:"name"`
+	RequiredCapability string `json:"required_capability"`
+	Target             string `json:"target"`
+	Created            bool   `json:"created"`
+}
+
+type shutdownHelperResponse struct {
+	ShuttingDown bool `json:"shutting_down"`
+}
+
 type udsRequest struct {
 	Method string `json:"method"`
 	Params any    `json:"params,omitempty"`
@@ -126,15 +146,27 @@ type udsResponse struct {
 // CheckAvailable verifies policy and UDS socket presence, degrading cleanly to
 // ErrPolicyDisabled or ErrNotSupported when unavailable.
 func (c *Client) CheckAvailable() error {
-	if c.cfg.PolicyPath != "" {
-		policy, err := LoadOptionalDevicePolicy(c.cfg.PolicyPath)
-		if err != nil {
-			return fmt.Errorf("%w: %w", ErrPolicyDisabled, err)
-		}
-		if !policy.RemotePairingEnabled {
-			return ErrPolicyDisabled
-		}
+	if err := c.checkPolicy(); err != nil {
+		return err
 	}
+	return c.checkSocket()
+}
+
+func (c *Client) checkPolicy() error {
+	if c.cfg.PolicyPath == "" {
+		return nil
+	}
+	policy, err := LoadOptionalDevicePolicy(c.cfg.PolicyPath)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrPolicyDisabled, err)
+	}
+	if !policy.RemotePairingEnabled {
+		return ErrPolicyDisabled
+	}
+	return nil
+}
+
+func (c *Client) checkSocket() error {
 	if c.cfg.SocketPath == "" {
 		return fmt.Errorf("%w: empty socket path", ErrNotSupported)
 	}
@@ -157,10 +189,11 @@ func (c *Client) CheckAvailable() error {
 	return nil
 }
 
-// Status queries the local helper's runtime status.
+// Status queries the local helper's runtime status (including PolicyEnabled and PolicyError
+// even when device-policy.jsonc currently disables pairing).
 func (c *Client) Status(ctx context.Context) (*Status, error) {
 	var out Status
-	if err := c.callRPC(ctx, "status", map[string]any{}, &out); err != nil {
+	if err := c.callLocalRPC(ctx, "status", map[string]any{}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -180,9 +213,9 @@ func (c *Client) ConfirmPairing(ctx context.Context, req ConfirmPairingRequest) 
 	return c.callRPC(ctx, "pairing.confirm", req, nil)
 }
 
-// RevokePeer revokes a paired peer grant and closes active streams.
+// RevokePeer revokes a paired peer grant and closes active streams (allowed even while policy is disabled).
 func (c *Client) RevokePeer(ctx context.Context, peerEID string) error {
-	return c.callRPC(ctx, "pairing.revoke", map[string]string{"peer_eid": peerEID}, nil)
+	return c.callLocalRPC(ctx, "pairing.revoke", map[string]string{"peer_eid": peerEID}, nil)
 }
 
 // Join joins a remote host using an out-of-band pair-invite/1:... token or #fragment URL.
@@ -192,6 +225,28 @@ func (c *Client) Join(ctx context.Context, req JoinRequest) (*JoinResponse, erro
 		return nil, err
 	}
 	return &out, nil
+}
+
+// RetargetService atomically updates a registered local service target (loopback TCP or unix:/abs/path)
+// without restarting pair-net-helper or dropping its active endpoint.
+func (c *Client) RetargetService(ctx context.Context, req RetargetServiceRequest) (*RetargetServiceResponse, error) {
+	var out RetargetServiceResponse
+	if err := c.callLocalRPC(ctx, "service.retarget", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ShutdownHelper requests a graceful local shutdown of pair-net-helper (clean exit 0 + UDS cleanup).
+func (c *Client) ShutdownHelper(ctx context.Context) error {
+	var out shutdownHelperResponse
+	if err := c.callLocalRPC(ctx, "helper.shutdown", map[string]any{}, &out); err != nil {
+		return err
+	}
+	if !out.ShuttingDown {
+		return errors.New("pair helper did not acknowledge shutdown")
+	}
+	return nil
 }
 
 // DialContext opens a raw bidirectional PQ-encrypted stream to a paired remote peer via
@@ -274,6 +329,17 @@ func (c *Client) callRPC(ctx context.Context, method string, params any, dst any
 	if err := c.CheckAvailable(); err != nil {
 		return err
 	}
+	return c.sendRPC(ctx, method, params, dst)
+}
+
+func (c *Client) callLocalRPC(ctx context.Context, method string, params any, dst any) error {
+	if err := c.checkSocket(); err != nil {
+		return err
+	}
+	return c.sendRPC(ctx, method, params, dst)
+}
+
+func (c *Client) sendRPC(ctx context.Context, method string, params any, dst any) error {
 
 	dialer := &net.Dialer{}
 	conn, err := dialer.DialContext(ctx, "unix", c.cfg.SocketPath)

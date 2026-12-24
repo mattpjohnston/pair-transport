@@ -10,32 +10,37 @@
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use iroh::endpoint::{Endpoint, presets};
 use iroh::{EndpointAddr, RelayMode};
-use pair_core::grant::GrantScope;
+use pair_core::grant::{Capability, GrantScope};
 use pair_core::identity::IdentityKeypair;
 use pair_core::pq::classical_only_provider_for_testing;
-use pair_helper::endpoint::{HelperConfig, HelperCore};
+use pair_core::token::{TokenKeyring, TokenSigner, TokenTier};
+use pair_helper::endpoint::{
+    HelperConfig, HelperCore, LocalServiceTarget, RegisteredService,
+    load_relay_auth_token_with_env, parse_service_spec,
+};
 use pair_helper::protocol::{
     ALPN_PAIR_CONTROL, ConfirmPairingParams, JoinParams, OpenPairingParams, RemoteControlResponse,
-    UdsRequest, UdsResponse,
+    RetargetServiceParams, StatusResult, UdsRequest, UdsResponse,
 };
 #[cfg(unix)]
 use pair_helper::uds::UdsControlServer;
+use pair_relay::{PairRelayConfig, PairRelayServer};
 #[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
 #[cfg(unix)]
-use tokio::net::UnixStream;
+use tokio::net::{UnixListener, UnixStream};
 
 fn unique_temp_dir(name: &str) -> PathBuf {
-    let mut bytes = [0u8; 8];
     let kp = IdentityKeypair::generate().expect("csprng");
-    bytes.copy_from_slice(&kp.endpoint_id().as_bytes()[..8]);
-    let suffix = data_encoding::HEXLOWER.encode(&bytes);
-    let dir = std::env::temp_dir().join(format!("pair-helper-test-{name}-{suffix}"));
+    let suffix = data_encoding::HEXLOWER.encode(&kp.endpoint_id().as_bytes()[..4]);
+    let dir = std::env::temp_dir().join(format!("ph-{name}-{suffix}"));
     fs::create_dir_all(&dir).expect("mkdir");
     dir
 }
@@ -515,4 +520,1122 @@ async fn policy_fail_closed_blocks_all_helper_network_operations() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+async fn pair_helpers_direct(
+    host: &std::sync::Arc<HelperCore>,
+    client: &std::sync::Arc<HelperCore>,
+    scope: GrantScope,
+) -> Vec<std::net::SocketAddr> {
+    let offer = host
+        .open_pairing(OpenPairingParams {
+            scope,
+            ttl_secs: 120,
+            grant_ttl_secs: None,
+            host_label: Some("test-host".into()),
+            base_fragment_url: None,
+            terminal_cols: None,
+            terminal_rows: None,
+        })
+        .await
+        .expect("open pairing");
+    let host_addrs = offer.direct_addrs.clone();
+    let invite_str = offer.invite.clone();
+    let join_task = tokio::spawn({
+        let client = client.clone();
+        let host_addrs = host_addrs.clone();
+        async move {
+            client
+                .join_host(JoinParams {
+                    invite: invite_str,
+                    peer_label: Some("test-client".into()),
+                    direct_addrs: host_addrs,
+                    wait_for_decision: true,
+                })
+                .await
+        }
+    });
+
+    let host_sas = {
+        let mut found = None;
+        for _ in 0..100 {
+            let st = host.status().await.expect("status");
+            if let Some(inv) = st
+                .pending_invites
+                .iter()
+                .find(|i| i.invite_id == offer.invite_id && i.pending_sas.is_some())
+            {
+                found = inv.pending_sas.clone();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        found.expect("host recorded pending SAS")
+    };
+
+    host.confirm_pairing_local(ConfirmPairingParams {
+        invite_id: offer.invite_id,
+        peer_eid: client.endpoint_id(),
+        sas: host_sas,
+    })
+    .expect("confirm local");
+
+    let join_res = join_task.await.expect("join task").expect("join ok");
+    assert_eq!(join_res.approved, Some(true));
+    host_addrs
+}
+
+/// Deliverable 1: Unix domain socket service targets (`unix:/abs/path.sock`) with real PQ
+/// `ALPN_PAIR_TUNNEL` stream splicing and strict symlink / non-socket rejection.
+#[cfg(unix)]
+#[tokio::test]
+async fn uds_service_target_pq_tunnel_and_symlink_rejection() {
+    let dir = unique_temp_dir("uds-target");
+
+    // Verify `--service` parsing for IPv4 loopback, IPv6 loopback, UDS, and invalid specs.
+    let v4 = parse_service_spec("svc-v4=oap_read_runs=127.0.0.1:8080").expect("ipv4 spec");
+    assert_eq!(v4.name, "svc-v4");
+    assert_eq!(v4.required_capability, Capability::OapReadRuns);
+    assert!(matches!(v4.target, LocalServiceTarget::LoopbackTcp(_)));
+
+    let v6 = parse_service_spec("svc-v6=oap_read_runs=[::1]:8080").expect("ipv6 spec");
+    assert!(matches!(v6.target, LocalServiceTarget::LoopbackTcp(_)));
+
+    assert!(parse_service_spec("bad-ip=oap_read_runs=192.168.1.5:8080").is_err());
+    assert!(parse_service_spec("bad-port=oap_read_runs=127.0.0.1:0").is_err());
+    assert!(parse_service_spec("rel-uds=baro_read_telemetry=unix:relative.sock").is_err());
+    assert!(parse_service_spec("empty-uds=baro_read_telemetry=unix:").is_err());
+
+    // Start a real local UDS echo server.
+    let backend_sock = dir.join("barod.sock");
+    let uds_listener = UnixListener::bind(&backend_sock).expect("bind backend uds");
+    let uds_server = tokio::spawn(async move {
+        while let Ok((mut conn, _)) = uds_listener.accept().await {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut conn);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.is_ok() {
+                    let reply = format!("uds-echo:{line}");
+                    let _ = conn.write_all(reply.as_bytes()).await;
+                    let _ = conn.shutdown().await;
+                }
+            });
+        }
+    });
+
+    // Symlink pointing at the real UDS must be rejected at parse time!
+    let symlink_sock = dir.join("evil-link.sock");
+    std::os::unix::fs::symlink(&backend_sock, &symlink_sock).expect("create symlink");
+    assert!(
+        parse_service_spec(&format!(
+            "evil=baro_read_telemetry=unix:{}",
+            symlink_sock.display()
+        ))
+        .is_err(),
+        "symlink unix target must be rejected"
+    );
+
+    // Pre-register a non-existent UDS path so we can swap a symlink / regular file onto it
+    // before connect time and prove connect-time `symlink_metadata` enforcement!
+    let swap_sock = dir.join("swapped.sock");
+    let valid_spec = parse_service_spec(&format!(
+        "baro-uds=baro_read_telemetry=unix:{}",
+        backend_sock.display()
+    ))
+    .expect("valid uds spec");
+    let swap_spec = parse_service_spec(&format!(
+        "swap-uds=baro_read_telemetry=unix:{}",
+        swap_sock.display()
+    ))
+    .expect("deferred uds spec");
+
+    let mut host_cfg = helper_config(dir.join("host"));
+    host_cfg.services = vec![valid_spec, swap_spec];
+    let host_core = HelperCore::new(host_cfg).expect("host core");
+    let client_core = HelperCore::new(helper_config(dir.join("client"))).expect("client core");
+    let host_addrs = pair_helpers_direct(&host_core, &client_core, GrantScope::BaroReadOnly).await;
+
+    // 1. Real PQ ALPN_PAIR_TUNNEL stream spliced directly into the local Unix domain socket!
+    let (conn, mut send, mut recv) = client_core
+        .open_tunnel(host_core.endpoint_id(), "baro-uds".into(), &host_addrs)
+        .await
+        .expect("open PQ tunnel to local UDS");
+    send.write_all(b"hello-pq-uds\n").await.expect("write");
+    send.finish().expect("finish");
+    let reply = recv.read_to_end(1024).await.expect("read reply");
+    assert_eq!(String::from_utf8_lossy(&reply), "uds-echo:hello-pq-uds\n");
+    conn.close(0u32.into(), b"done");
+
+    // 2. Place a symlink at `swap_sock` after registration -> connect-time check MUST reject!
+    std::os::unix::fs::symlink(&backend_sock, &swap_sock).expect("swap symlink");
+    let symlink_err = client_core
+        .open_tunnel(host_core.endpoint_id(), "swap-uds".into(), &host_addrs)
+        .await
+        .expect_err("connect-time symlink UDS must be rejected");
+    assert!(
+        symlink_err.to_string().contains("symlink"),
+        "expected symlink rejection error, got: {symlink_err}"
+    );
+    fs::remove_file(&swap_sock).expect("rm symlink");
+
+    // 3. Place a regular file (not a socket) at `swap_sock` -> connect-time check MUST reject!
+    fs::write(&swap_sock, b"not a socket").expect("write regular file");
+    let non_sock_err = client_core
+        .open_tunnel(host_core.endpoint_id(), "swap-uds".into(), &host_addrs)
+        .await
+        .expect_err("non-socket UDS target must be rejected");
+    assert!(
+        non_sock_err.to_string().contains("not a unix socket"),
+        "expected non-socket rejection error, got: {non_sock_err}"
+    );
+
+    uds_server.abort();
+    client_core.shutdown_endpoint().await;
+    host_core.shutdown_endpoint().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Deliverable 2: Process-safe relay auth token loading (`--relay-auth-token-env` and
+/// `--relay-auth-token-file` with `O_NOFOLLOW` + `0600` enforcement + mutual exclusion).
+#[cfg(unix)]
+#[tokio::test]
+async fn relay_auth_token_env_file_permissions_symlink_and_cli_mutex() {
+    let dir = unique_temp_dir("token-load");
+
+    // 1. Env var loading trims newline, fails closed when unset or blank.
+    let from_env = load_relay_auth_token_with_env(None, Some("PAIR_TOK"), None, |_| {
+        Ok("  rat_v1.payload.sig\n".into())
+    })
+    .expect("env token");
+    assert_eq!(from_env.as_deref(), Some("rat_v1.payload.sig"));
+
+    assert!(
+        load_relay_auth_token_with_env(None, Some("MISSING"), None, |_| {
+            Err(std::env::VarError::NotPresent)
+        })
+        .is_err(),
+        "unset env var must fail closed"
+    );
+    assert!(
+        load_relay_auth_token_with_env(None, Some("EMPTY"), None, |_| Ok("   \n".into())).is_err(),
+        "empty env var must fail closed"
+    );
+
+    // 2. 0600 regular file loads cleanly; 0644 and symlink are rejected.
+    let secret_file = dir.join("relay.token");
+    fs::write(&secret_file, "rat_v1.filepayload.filesig\n").expect("write token file");
+    fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+    let from_file =
+        load_relay_auth_token_with_env(None, None, Some(&secret_file), |_| unreachable!())
+            .expect("0600 file token");
+    assert_eq!(from_file.as_deref(), Some("rat_v1.filepayload.filesig"));
+
+    let bad_mode_file = dir.join("world.token");
+    fs::write(&bad_mode_file, "rat_v1.badmode.sig\n").expect("write 0644 token");
+    fs::set_permissions(&bad_mode_file, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    let err_0644 =
+        load_relay_auth_token_with_env(None, None, Some(&bad_mode_file), |_| unreachable!())
+            .expect_err("0644 token file must be rejected");
+    assert!(
+        err_0644.to_string().contains("insecure file permissions"),
+        "unexpected 0644 error: {err_0644}"
+    );
+
+    let link_file = dir.join("link.token");
+    std::os::unix::fs::symlink(&secret_file, &link_file).expect("symlink token");
+    let err_link = load_relay_auth_token_with_env(None, None, Some(&link_file), |_| unreachable!())
+        .expect_err("symlink token file must be rejected");
+    assert!(
+        err_link.to_string().contains("symlink"),
+        "unexpected symlink error: {err_link}"
+    );
+
+    // 3. Mutually exclusive combinations must fail closed.
+    assert!(
+        load_relay_auth_token_with_env(Some("tok"), Some("ENV"), None, |_| Ok("tok".into()))
+            .is_err()
+    );
+    assert!(
+        load_relay_auth_token_with_env(Some("tok"), None, Some(&secret_file), |_| unreachable!())
+            .is_err()
+    );
+    assert!(
+        load_relay_auth_token_with_env(None, Some("ENV"), Some(&secret_file), |_| Ok("tok".into()))
+            .is_err()
+    );
+
+    // 4. Exercise real `pair-net-helper` CLI binary for mutual exclusion, 0644 rejection, symlink
+    // rejection, env loading, and 0600 file loading!
+    let bin = env!("CARGO_BIN_EXE_pair-net-helper");
+
+    let conflict = Command::new(bin)
+        .args([
+            "--uds-path",
+            &dir.join("c.sock").display().to_string(),
+            "--state-dir",
+            &dir.join("c-state").display().to_string(),
+            "--relay-auth-token",
+            "rat_v1.a.b",
+            "--relay-auth-token-env",
+            "PAIR_TEST_TOK",
+        ])
+        .output()
+        .expect("run conflict");
+    assert!(
+        !conflict.status.success(),
+        "conflicting auth token flags must fail"
+    );
+
+    let bad_0644_cli = Command::new(bin)
+        .args([
+            "--uds-path",
+            &dir.join("m.sock").display().to_string(),
+            "--state-dir",
+            &dir.join("m-state").display().to_string(),
+            "--relay-auth-token-file",
+            &bad_mode_file.display().to_string(),
+        ])
+        .output()
+        .expect("run 0644 cli");
+    assert!(
+        !bad_0644_cli.status.success(),
+        "0644 --relay-auth-token-file must fail"
+    );
+
+    let symlink_cli = Command::new(bin)
+        .args([
+            "--uds-path",
+            &dir.join("l.sock").display().to_string(),
+            "--state-dir",
+            &dir.join("l-state").display().to_string(),
+            "--relay-auth-token-file",
+            &link_file.display().to_string(),
+        ])
+        .output()
+        .expect("run symlink cli");
+    assert!(
+        !symlink_cli.status.success(),
+        "symlink --relay-auth-token-file must fail"
+    );
+
+    let missing_env_cli = Command::new(bin)
+        .env_remove("PAIR_MISSING_TOKEN_VAR")
+        .args([
+            "--uds-path",
+            &dir.join("e.sock").display().to_string(),
+            "--state-dir",
+            &dir.join("e-state").display().to_string(),
+            "--relay-auth-token-env",
+            "PAIR_MISSING_TOKEN_VAR",
+        ])
+        .output()
+        .expect("run missing env cli");
+    assert!(
+        !missing_env_cli.status.success(),
+        "unset --relay-auth-token-env must fail"
+    );
+
+    // Valid `--relay-auth-token-env` starts cleanly and exits 0 on `helper.shutdown`.
+    let env_sock = dir.join("env-ok.sock");
+    let mut env_child = Command::new(bin)
+        .env("PAIR_VALID_TOKEN_VAR", "rat_v1.env.ok\n")
+        .args([
+            "--uds-path",
+            &env_sock.display().to_string(),
+            "--state-dir",
+            &dir.join("env-ok-state").display().to_string(),
+            "--relay-auth-token-env",
+            "PAIR_VALID_TOKEN_VAR",
+            "--print-ready-json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn env helper");
+    read_ready_line(&mut env_child);
+    let shut = uds_rpc(&env_sock, "helper.shutdown", serde_json::json!({})).await;
+    assert!(shut.ok, "helper.shutdown must succeed: {shut:?}");
+    let status = env_child.wait().expect("wait env helper");
+    assert!(status.success(), "env helper must exit 0");
+    assert!(!env_sock.exists(), "socket must be removed on shutdown");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Deliverable 3: Dynamic `device-policy.jsonc` re-evaluation on a live running helper with an
+/// active grant — immediate `403`/fail-closed rejection and seamless recovery when restored.
+#[cfg(unix)]
+#[tokio::test]
+async fn live_device_policy_reevaluation_rejects_and_recovers_without_restart() {
+    let dir = unique_temp_dir("live-policy");
+    let policy_path = dir.join("device-policy.jsonc");
+    fs::write(&policy_path, r#"{"remote_pairing_enabled": true}"#).expect("write enabled policy");
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+
+    // Local TCP echo service exposed on host.
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tcp");
+    let tcp_addr = tcp_listener.local_addr().expect("tcp addr");
+    let tcp_server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = tcp_listener.accept().await {
+            tokio::spawn(async move {
+                let _ = stream.write_all(b"live-policy-ok\n").await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let mut host_cfg = helper_config(dir.join("host"));
+    host_cfg.policy_path = Some(policy_path.clone());
+    host_cfg.services = vec![RegisteredService {
+        name: "baro-stream".into(),
+        required_capability: Capability::BaroReadTelemetry,
+        target: LocalServiceTarget::LoopbackTcp(tcp_addr),
+    }];
+    let host_core = HelperCore::new(host_cfg).expect("host core");
+    let client_core = HelperCore::new(helper_config(dir.join("client"))).expect("client core");
+
+    let host_addrs = pair_helpers_direct(&host_core, &client_core, GrantScope::BaroReadOnly).await;
+
+    // Baseline: policy enabled -> status, baro snapshot, and tunnel all succeed!
+    let st_ok = host_core.status().await.expect("status");
+    assert!(st_ok.policy_enabled);
+    assert!(st_ok.policy_error.is_none());
+
+    let snap_ok = client_core
+        .send_baro_request(host_core.endpoint_id(), "snapshot".into(), &host_addrs)
+        .await
+        .expect("snapshot ok");
+    assert!(snap_ok.ok && snap_ok.status == 200);
+
+    let (conn, mut send, mut recv) = client_core
+        .open_tunnel(host_core.endpoint_id(), "baro-stream".into(), &host_addrs)
+        .await
+        .expect("tunnel ok");
+    let _ = send.finish();
+    assert_eq!(
+        String::from_utf8_lossy(&recv.read_to_end(256).await.expect("read")),
+        "live-policy-ok\n"
+    );
+    conn.close(0u32.into(), b"done");
+
+    // Admin disables pairing live WITHOUT restarting host!
+    fs::write(&policy_path, r#"{"remote_pairing_enabled": false}"#).expect("disable policy");
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+
+    let st_disabled = host_core.status().await.expect("status disabled");
+    assert!(!st_disabled.policy_enabled);
+
+    assert!(
+        host_core
+            .open_pairing(OpenPairingParams {
+                scope: GrantScope::BaroReadOnly,
+                ttl_secs: 60,
+                grant_ttl_secs: None,
+                host_label: None,
+                base_fragment_url: None,
+                terminal_cols: None,
+                terminal_rows: None,
+            })
+            .await
+            .is_err(),
+        "open_pairing must fail immediately when policy disabled live"
+    );
+
+    let snap_denied = client_core
+        .send_baro_request(host_core.endpoint_id(), "snapshot".into(), &host_addrs)
+        .await
+        .expect("snapshot denied reply");
+    assert!(!snap_denied.ok);
+    assert_eq!(snap_denied.status, 403);
+    assert!(
+        snap_denied
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("policy_disabled")),
+        "expected policy_disabled in baro error, got: {snap_denied:?}"
+    );
+
+    let tunnel_denied = client_core
+        .open_tunnel(host_core.endpoint_id(), "baro-stream".into(), &host_addrs)
+        .await
+        .expect_err("tunnel must fail immediately when policy disabled live");
+    assert!(
+        tunnel_denied.to_string().contains("policy_disabled"),
+        "expected policy_disabled on tunnel denial, got: {tunnel_denied}"
+    );
+
+    // Malformed JSONC -> fail closed with diagnostic `policy_error`!
+    fs::write(&policy_path, "{ malformed jsonc !!!").expect("write malformed");
+    let st_malformed = host_core.status().await.expect("status malformed");
+    assert!(!st_malformed.policy_enabled);
+    assert!(st_malformed.policy_error.is_some());
+
+    // World-writable permissions (`0666`) on valid JSONC -> fail closed with diagnostic `policy_error`!
+    fs::write(&policy_path, r#"{"remote_pairing_enabled": true}"#).expect("write valid json");
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o666)).expect("chmod 0666");
+    let st_writable = host_core.status().await.expect("status writable");
+    assert!(!st_writable.policy_enabled);
+    assert!(st_writable.policy_error.is_some());
+
+    // Restore valid `0644` policy -> live helper recovers immediately WITHOUT restart!
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o644)).expect("restore 0644");
+    let st_recovered = host_core.status().await.expect("status recovered");
+    assert!(st_recovered.policy_enabled);
+    assert!(st_recovered.policy_error.is_none());
+
+    let snap_recovered = client_core
+        .send_baro_request(host_core.endpoint_id(), "snapshot".into(), &host_addrs)
+        .await
+        .expect("snapshot recovered");
+    assert!(snap_recovered.ok && snap_recovered.status == 200);
+
+    let (conn2, mut send2, mut recv2) = client_core
+        .open_tunnel(host_core.endpoint_id(), "baro-stream".into(), &host_addrs)
+        .await
+        .expect("tunnel recovered");
+    let _ = send2.finish();
+    assert_eq!(
+        String::from_utf8_lossy(&recv2.read_to_end(256).await.expect("read 2")),
+        "live-policy-ok\n"
+    );
+    conn2.close(0u32.into(), b"done");
+
+    tcp_server.abort();
+    client_core.shutdown_endpoint().await;
+    host_core.shutdown_endpoint().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression tests for live policy enforcement on already-open spliced streams, scope narrowing,
+/// and remote join reservation with disallowed scope.
+#[cfg(unix)]
+#[tokio::test]
+async fn live_policy_severs_open_tunnel_narrows_scopes_and_rejects_disallowed_join_scope() {
+    let dir = unique_temp_dir("live-evict");
+    let policy_path = dir.join("device-policy.jsonc");
+    fs::write(
+        &policy_path,
+        r#"{"remote_pairing_enabled": true, "allowed_scopes": ["baro_read_only", "oap_viewer"]}"#,
+    )
+    .expect("write policy");
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+
+    // Long-lived echo backend holding streams open until peer disconnects.
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
+    let tcp_addr = tcp_listener.local_addr().expect("echo addr");
+    let echo_srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = tcp_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                while let Ok(n) = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await {
+                    if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut host_cfg = helper_config(dir.join("host"));
+    host_cfg.policy_path = Some(policy_path.clone());
+    host_cfg.services = vec![RegisteredService {
+        name: "baro-long".into(),
+        required_capability: Capability::BaroReadTelemetry,
+        target: LocalServiceTarget::LoopbackTcp(tcp_addr),
+    }];
+    let host_core = HelperCore::new(host_cfg).expect("host core");
+    let client_core = HelperCore::new(helper_config(dir.join("client"))).expect("client core");
+    let joiner2_core = HelperCore::new(helper_config(dir.join("joiner2"))).expect("joiner2 core");
+
+    let host_addrs = pair_helpers_direct(&host_core, &client_core, GrantScope::BaroReadOnly).await;
+
+    // 1. Open a long-lived spliced tunnel stream and verify live traffic flows.
+    let (conn, mut send, mut recv) = client_core
+        .open_tunnel(host_core.endpoint_id(), "baro-long".into(), &host_addrs)
+        .await
+        .expect("open long tunnel");
+    send.write_all(b"ping-1\n").await.expect("write ping");
+    let mut ping_buf = [0u8; 7];
+    recv.read_exact(&mut ping_buf).await.expect("read pong");
+    assert_eq!(&ping_buf, b"ping-1\n");
+
+    // Open a BaroReadOnly invite BEFORE narrowing scopes so we can test disallowed join scope too!
+    let open_offer = host_core
+        .open_pairing(OpenPairingParams {
+            scope: GrantScope::BaroReadOnly,
+            ttl_secs: 120,
+            grant_ttl_secs: None,
+            host_label: Some("scope-test".into()),
+            base_fragment_url: None,
+            terminal_cols: None,
+            terminal_rows: None,
+        })
+        .await
+        .expect("open invite");
+
+    // 2. Narrow `allowed_scopes` live to exclude `baro_read_only` WITHOUT calling `status()`!
+    // The background policy watcher must sever the already-open BaroReadOnly tunnel within ~1s!
+    fs::write(
+        &policy_path,
+        r#"{"remote_pairing_enabled": true, "allowed_scopes": ["oap_viewer"]}"#,
+    )
+    .expect("narrow scopes");
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+
+    tokio::time::timeout(Duration::from_secs(3), conn.closed())
+        .await
+        .expect("already-open tunnel connection must be severed when scope is narrowed live");
+
+    // 3. Remote joiner presenting the previously opened `BaroReadOnly` invite must be immediately
+    // rejected with `policy_disabled` (never mutating/reserving or hanging for 300s)!
+    let join_err = tokio::time::timeout(
+        Duration::from_secs(5),
+        joiner2_core.join_host(JoinParams {
+            invite: open_offer.invite.clone(),
+            peer_label: Some("late-joiner".into()),
+            direct_addrs: host_addrs.clone(),
+            wait_for_decision: true,
+        }),
+    )
+    .await
+    .expect("disallowed-scope join must reject immediately without hanging")
+    .expect_err("disallowed-scope join must fail");
+    assert!(
+        join_err.to_string().contains("policy_disabled"),
+        "expected policy_disabled rejection, got: {join_err}"
+    );
+
+    echo_srv.abort();
+    joiner2_core.shutdown_endpoint().await;
+    client_core.shutdown_endpoint().await;
+    host_core.shutdown_endpoint().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression tests (Round 2):
+/// 1. A relay-backed helper with `policy_path` disconnects its relay endpoint when policy is
+///    disabled AND automatically brings it back online when policy is restored WITHOUT calling `status()`.
+/// 2. A direct-LAN client helper with `policy_path` severs its already-open outbound tunnel when
+///    its local policy is disabled live.
+#[cfg(unix)]
+#[tokio::test]
+async fn live_policy_relay_auto_recovers_and_client_severs_outbound_direct_tunnel() {
+    let dir = unique_temp_dir("r2-policy");
+
+    // --- Part 1: Relay endpoint policy suspension & automatic recovery without calling status() ---
+    let signer_kp = IdentityKeypair::generate().expect("signer");
+    let signer = TokenSigner::new("kr2", signer_kp);
+    let mut keyring = TokenKeyring::new();
+    keyring
+        .insert_public_key("kr2", signer.public_key_bytes())
+        .expect("insert pubkey");
+    let relay = PairRelayServer::spawn(PairRelayConfig::dev_localhost(keyring))
+        .await
+        .expect("spawn relay");
+    let cert_der = relay.dev_cert_der().expect("dev cert").clone();
+
+    let host_policy = dir.join("host-policy.jsonc");
+    fs::write(&host_policy, r#"{"remote_pairing_enabled": true}"#).expect("write host policy");
+    fs::set_permissions(&host_policy, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+
+    let host_state = dir.join("relay-host");
+    let client_state = dir.join("relay-client");
+    let host_kp =
+        IdentityKeypair::load_or_create(&host_state.join("identity.key")).expect("host key");
+    let client_kp =
+        IdentityKeypair::load_or_create(&client_state.join("identity.key")).expect("client key");
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+        + 900;
+    let host_tok = signer
+        .mint(
+            host_kp.endpoint_id(),
+            "local",
+            exp,
+            TokenTier::Bootstrap,
+            512,
+        )
+        .expect("host tok");
+    let client_tok = signer
+        .mint(
+            client_kp.endpoint_id(),
+            "local",
+            exp,
+            TokenTier::Bootstrap,
+            512,
+        )
+        .expect("client tok");
+
+    let relay_host = HelperCore::new(HelperConfig {
+        state_dir: host_state,
+        policy_path: Some(host_policy.clone()),
+        relay_url: Some(relay.relay_url().to_string()),
+        relay_auth_token: Some(host_tok),
+        relay_ca_cert_der: Some(cert_der.clone()),
+        relay_only: true,
+        services: Vec::new(),
+    })
+    .expect("relay host");
+    let relay_client = HelperCore::new(HelperConfig {
+        state_dir: client_state,
+        policy_path: None,
+        relay_url: Some(relay.relay_url().to_string()),
+        relay_auth_token: Some(client_tok),
+        relay_ca_cert_der: Some(cert_der),
+        relay_only: true,
+        services: Vec::new(),
+    })
+    .expect("relay client");
+
+    let _ = pair_helpers_direct(&relay_host, &relay_client, GrantScope::BaroReadOnly).await;
+    assert!(relay_host.is_endpoint_online().await);
+
+    // Disable host policy WITHOUT calling status() -> watcher must drop the relay endpoint!
+    fs::write(&host_policy, r#"{"remote_pairing_enabled": false}"#).expect("disable host policy");
+    fs::set_permissions(&host_policy, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    let mut went_offline = false;
+    for _ in 0..40 {
+        if !relay_host.is_endpoint_online().await {
+            went_offline = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+    assert!(
+        went_offline,
+        "relay endpoint must disconnect automatically when device-policy.jsonc disables pairing"
+    );
+
+    // Restore host policy WITHOUT calling status() -> watcher must auto-restore the relay endpoint!
+    fs::write(&host_policy, r#"{"remote_pairing_enabled": true}"#).expect("restore host policy");
+    fs::set_permissions(&host_policy, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    let mut came_back_online = false;
+    for _ in 0..80 {
+        if relay_host.is_endpoint_online().await {
+            came_back_online = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+    assert!(
+        came_back_online,
+        "relay endpoint must auto-recover when device-policy.jsonc is restored without calling status()"
+    );
+
+    let snap = relay_client
+        .send_baro_request(relay_host.endpoint_id(), "snapshot".into(), &[])
+        .await
+        .expect("snapshot after auto-recovery");
+    assert!(snap.ok && snap.status == 200);
+
+    relay_client.shutdown_endpoint().await;
+    relay_host.shutdown_endpoint().await;
+    relay.shutdown().await.expect("relay shutdown");
+
+    // --- Part 2: Direct-LAN client severs already-open outbound tunnel when local policy disables ---
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
+    let tcp_addr = tcp_listener.local_addr().expect("echo addr");
+    let echo_srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = tcp_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                while let Ok(n) = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await {
+                    if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let client_policy = dir.join("client-policy.jsonc");
+    fs::write(&client_policy, r#"{"remote_pairing_enabled": true}"#).expect("write client policy");
+    fs::set_permissions(&client_policy, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+
+    let mut lan_host_cfg = helper_config(dir.join("lan-host"));
+    lan_host_cfg.services = vec![RegisteredService {
+        name: "baro-lan".into(),
+        required_capability: Capability::BaroReadTelemetry,
+        target: LocalServiceTarget::LoopbackTcp(tcp_addr),
+    }];
+    let lan_host = HelperCore::new(lan_host_cfg).expect("lan host");
+
+    let mut lan_client_cfg = helper_config(dir.join("lan-client"));
+    lan_client_cfg.policy_path = Some(client_policy.clone());
+    let lan_client = HelperCore::new(lan_client_cfg).expect("lan client");
+
+    let lan_addrs = pair_helpers_direct(&lan_host, &lan_client, GrantScope::BaroReadOnly).await;
+    let (out_conn, mut out_send, mut out_recv) = lan_client
+        .open_tunnel(lan_host.endpoint_id(), "baro-lan".into(), &lan_addrs)
+        .await
+        .expect("open outbound direct tunnel");
+    out_send.write_all(b"ok\n").await.expect("write ok");
+    let mut reply_buf = [0u8; 3];
+    out_recv.read_exact(&mut reply_buf).await.expect("read ok");
+    assert_eq!(&reply_buf, b"ok\n");
+
+    // Disable CLIENT's local policy -> outbound direct tunnel MUST be severed automatically!
+    fs::write(&client_policy, r#"{"remote_pairing_enabled": false}"#).expect("disable client");
+    fs::set_permissions(&client_policy, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    tokio::time::timeout(Duration::from_secs(3), out_conn.closed())
+        .await
+        .expect("already-open outbound direct tunnel must be severed on local policy disable");
+
+    echo_srv.abort();
+    lan_client.shutdown_endpoint().await;
+    lan_host.shutdown_endpoint().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Deliverable 4: Local-only `service.retarget` (TCP port A -> TCP port B -> UDS socket C through
+/// a real PQ `pair-relay`) AND graceful `helper.shutdown` (clean exit 0 + socket cleanup).
+#[cfg(unix)]
+#[tokio::test]
+async fn service_retarget_live_over_pq_relay_and_graceful_helper_shutdown() {
+    let dir = unique_temp_dir("retarget-shutdown");
+
+    // 1. Spawn local strict-PQ `pair-relay`.
+    let signer_kp = IdentityKeypair::generate().expect("signer");
+    let signer = TokenSigner::new("ktest", signer_kp);
+    let mut keyring = TokenKeyring::new();
+    keyring
+        .insert_public_key("ktest", signer.public_key_bytes())
+        .expect("insert pubkey");
+    let relay = PairRelayServer::spawn(PairRelayConfig::dev_localhost(keyring))
+        .await
+        .expect("spawn relay");
+    let cert_der = relay.dev_cert_der().expect("dev cert").clone();
+    let cert_path = dir.join("relay.der");
+    fs::write(&cert_path, cert_der.as_ref()).expect("write relay der");
+
+    // 2. Start Backend A (TCP), Backend B (TCP), and Backend C (UDS).
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind A");
+    let addr_a = listener_a.local_addr().expect("addr A");
+    let srv_a = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener_a.accept().await {
+            tokio::spawn(async move {
+                let _ = s.write_all(b"backend-A\n").await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind B");
+    let addr_b = listener_b.local_addr().expect("addr B");
+    let srv_b = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener_b.accept().await {
+            tokio::spawn(async move {
+                let _ = s.write_all(b"backend-B\n").await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+
+    let sock_c = dir.join("backend-c.sock");
+    let listener_c = UnixListener::bind(&sock_c).expect("bind C");
+    let srv_c = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener_c.accept().await {
+            tokio::spawn(async move {
+                let _ = s.write_all(b"backend-C-uds\n").await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+
+    // 3. Pre-create host & client identities so we can mint exact `rat_v1` tokens.
+    let host_state = dir.join("host-state");
+    let host_kp =
+        IdentityKeypair::load_or_create(&host_state.join("identity.key")).expect("host key");
+    let client_state = dir.join("client-state");
+    let client_kp =
+        IdentityKeypair::load_or_create(&client_state.join("identity.key")).expect("client key");
+
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+        + 900;
+    let host_token = signer
+        .mint(
+            host_kp.endpoint_id(),
+            "local",
+            exp,
+            TokenTier::Bootstrap,
+            512,
+        )
+        .expect("host token");
+    let client_token = signer
+        .mint(
+            client_kp.endpoint_id(),
+            "local",
+            exp,
+            TokenTier::Bootstrap,
+            512,
+        )
+        .expect("client token");
+
+    let host_token_file = dir.join("host.token");
+    fs::write(&host_token_file, format!("{host_token}\n")).expect("write host token");
+    fs::set_permissions(&host_token_file, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+    // 4. Spawn real `pair-net-helper` host binary (`--relay-only` + `--relay-auth-token-file`).
+    let host_sock = dir.join("host.sock");
+    let mut host_child = Command::new(env!("CARGO_BIN_EXE_pair-net-helper"))
+        .args([
+            "--uds-path",
+            &host_sock.display().to_string(),
+            "--state-dir",
+            &host_state.display().to_string(),
+            "--relay-url",
+            relay.relay_url().as_str(),
+            "--relay-auth-token-file",
+            &host_token_file.display().to_string(),
+            "--relay-ca-cert-der",
+            &cert_path.display().to_string(),
+            "--relay-only",
+            "--service",
+            &format!("baro-stream=baro_read_telemetry={addr_a}"),
+            "--print-ready-json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn host helper");
+    let ready = read_ready_line(&mut host_child);
+    assert_eq!(ready["endpoint_id"], host_kp.endpoint_id().to_hex());
+
+    // 5. Create relay-only client helper and pair through `pair-relay`.
+    let client_core = HelperCore::new(HelperConfig {
+        state_dir: client_state,
+        policy_path: None,
+        relay_url: Some(relay.relay_url().to_string()),
+        relay_auth_token: Some(client_token),
+        relay_ca_cert_der: Some(cert_der),
+        relay_only: true,
+        services: Vec::new(),
+    })
+    .expect("client core");
+
+    let open_resp = uds_rpc(
+        &host_sock,
+        "pairing.open",
+        serde_json::to_value(OpenPairingParams {
+            scope: GrantScope::BaroReadOnly,
+            ttl_secs: 120,
+            grant_ttl_secs: None,
+            host_label: Some("retarget-host".into()),
+            base_fragment_url: None,
+            terminal_cols: None,
+            terminal_rows: None,
+        })
+        .expect("open json"),
+    )
+    .await;
+    assert!(open_resp.ok, "pairing.open failed: {open_resp:?}");
+    let open_res = open_resp.result.expect("open result");
+    let invite_id = open_res["invite_id"]
+        .as_str()
+        .expect("invite_id")
+        .to_string();
+    let invite_str = open_res["invite"].as_str().expect("invite").to_string();
+
+    let join_task = tokio::spawn({
+        let client_core = client_core.clone();
+        async move {
+            client_core
+                .join_host(JoinParams {
+                    invite: invite_str,
+                    peer_label: Some("retarget-client".into()),
+                    direct_addrs: Vec::new(),
+                    wait_for_decision: true,
+                })
+                .await
+        }
+    });
+
+    let pending_sas = {
+        let mut found = None;
+        for _ in 0..150 {
+            let st_resp = uds_rpc(&host_sock, "status", serde_json::json!({})).await;
+            let st: StatusResult =
+                serde_json::from_value(st_resp.result.expect("status result")).expect("status");
+            if let Some(inv) = st
+                .pending_invites
+                .iter()
+                .find(|i| i.invite_id == invite_id && i.pending_sas.is_some())
+            {
+                found = inv.pending_sas.clone();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        found.expect("host pending SAS")
+    };
+
+    let confirm_resp = uds_rpc(
+        &host_sock,
+        "pairing.confirm",
+        serde_json::to_value(ConfirmPairingParams {
+            invite_id,
+            peer_eid: client_core.endpoint_id(),
+            sas: pending_sas,
+        })
+        .expect("confirm json"),
+    )
+    .await;
+    assert!(confirm_resp.ok, "confirm failed: {confirm_resp:?}");
+    let join_res = join_task.await.expect("join task").expect("join ok");
+    assert_eq!(join_res.approved, Some(true));
+
+    // 6. Dial through PQ relay -> hits Backend A.
+    let (conn_a, mut send_a, mut recv_a) = client_core
+        .open_tunnel(host_kp.endpoint_id(), "baro-stream".into(), &[])
+        .await
+        .expect("dial A");
+    let _ = send_a.finish();
+    assert_eq!(
+        String::from_utf8_lossy(&recv_a.read_to_end(256).await.expect("read A")),
+        "backend-A\n"
+    );
+    conn_a.close(0u32.into(), b"done");
+
+    // 7. Retarget live to Backend B via local UDS `service.retarget`!
+    let retarget_b = uds_rpc(
+        &host_sock,
+        "service.retarget",
+        serde_json::to_value(RetargetServiceParams {
+            name: "baro-stream".into(),
+            target: addr_b.to_string(),
+            required_capability: None,
+        })
+        .expect("retarget json"),
+    )
+    .await;
+    assert!(retarget_b.ok, "retarget B failed: {retarget_b:?}");
+    assert_eq!(
+        retarget_b
+            .result
+            .as_ref()
+            .and_then(|v| v["created"].as_bool()),
+        Some(false)
+    );
+
+    // Endpoint stayed online with identical identity!
+    let st_mid: StatusResult = serde_json::from_value(
+        uds_rpc(&host_sock, "status", serde_json::json!({}))
+            .await
+            .result
+            .expect("status"),
+    )
+    .expect("parse status");
+    assert!(st_mid.endpoint_online);
+    assert_eq!(st_mid.endpoint_id, host_kp.endpoint_id());
+
+    // Dial through PQ relay -> immediately hits Backend B!
+    let (conn_b, mut send_b, mut recv_b) = client_core
+        .open_tunnel(host_kp.endpoint_id(), "baro-stream".into(), &[])
+        .await
+        .expect("dial B");
+    let _ = send_b.finish();
+    assert_eq!(
+        String::from_utf8_lossy(&recv_b.read_to_end(256).await.expect("read B")),
+        "backend-B\n"
+    );
+    conn_b.close(0u32.into(), b"done");
+
+    // 8. Retarget live to Backend C (Unix domain socket) via `service.retarget`!
+    let retarget_c = uds_rpc(
+        &host_sock,
+        "service.retarget",
+        serde_json::to_value(RetargetServiceParams {
+            name: "baro-stream".into(),
+            target: format!("unix:{}", sock_c.display()),
+            required_capability: None,
+        })
+        .expect("retarget C json"),
+    )
+    .await;
+    assert!(retarget_c.ok, "retarget C failed: {retarget_c:?}");
+
+    let (conn_c, mut send_c, mut recv_c) = client_core
+        .open_tunnel(host_kp.endpoint_id(), "baro-stream".into(), &[])
+        .await
+        .expect("dial C");
+    let _ = send_c.finish();
+    assert_eq!(
+        String::from_utf8_lossy(&recv_c.read_to_end(256).await.expect("read C")),
+        "backend-C-uds\n"
+    );
+    conn_c.close(0u32.into(), b"done");
+
+    // Invalid retargets (non-loopback IP, symlink UDS) fail cleanly without breaking existing route.
+    let bad_retarget = uds_rpc(
+        &host_sock,
+        "service.retarget",
+        serde_json::json!({ "name": "baro-stream", "target": "203.0.113.10:8080" }),
+    )
+    .await;
+    assert!(!bad_retarget.ok && bad_retarget.status == 400);
+
+    let sym_c = dir.join("sym-c.sock");
+    std::os::unix::fs::symlink(&sock_c, &sym_c).expect("symlink c");
+    let sym_retarget = uds_rpc(
+        &host_sock,
+        "service.retarget",
+        serde_json::json!({ "name": "baro-stream", "target": format!("unix:{}", sym_c.display()) }),
+    )
+    .await;
+    assert!(!sym_retarget.ok && sym_retarget.status == 403);
+
+    // 9. Graceful `helper.shutdown` -> exits 0 and cleans up UDS socket!
+    let shut_resp = uds_rpc(&host_sock, "helper.shutdown", serde_json::json!({})).await;
+    assert!(shut_resp.ok, "helper.shutdown failed: {shut_resp:?}");
+    assert_eq!(
+        shut_resp
+            .result
+            .as_ref()
+            .and_then(|v| v["shutting_down"].as_bool()),
+        Some(true)
+    );
+    let exit_status = tokio::task::spawn_blocking(move || host_child.wait())
+        .await
+        .expect("join wait")
+        .expect("wait host");
+    assert!(
+        exit_status.success(),
+        "host helper must exit cleanly with code 0, got {exit_status:?}"
+    );
+    assert!(
+        !Path::new(&host_sock).exists(),
+        "UDS socket must be removed on clean shutdown"
+    );
+
+    srv_a.abort();
+    srv_b.abort();
+    srv_c.abort();
+    client_core.shutdown_endpoint().await;
+    relay.shutdown().await.expect("relay shutdown");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+fn read_ready_line(child: &mut std::process::Child) -> serde_json::Value {
+    use std::io::{BufRead, Read};
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read ready line");
+    if line.is_empty() {
+        let mut err_out = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut err_out);
+        }
+        let status = child.try_wait().ok().flatten();
+        panic!("child exited before printing ready banner (status={status:?}): {err_out}");
+    }
+    serde_json::from_str(&line).expect("parse ready banner json")
 }

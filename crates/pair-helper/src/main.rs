@@ -1,12 +1,10 @@
 //! `pair-net-helper` binary (symlinkable as `baro-net-pair` and `oap-net-pair`).
 
 use std::fs;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Parser;
-use pair_core::grant::Capability;
-use pair_helper::endpoint::{HelperConfig, HelperCore, LocalServiceTarget, RegisteredService};
+use pair_helper::endpoint::{HelperConfig, HelperCore, load_relay_auth_token, parse_service_spec};
 use pair_helper::uds::UdsControlServer;
 use rustls_pki_types::CertificateDer;
 use serde::Serialize;
@@ -30,16 +28,22 @@ struct Args {
     /// Optional relay URL (e.g. `https://eu1.relay.example.com/`).
     #[arg(long)]
     relay_url: Option<String>,
-    /// Optional `rat_v1` relay authorization token.
-    #[arg(long)]
+    /// Optional `rat_v1` relay authorization token (prefer `--relay-auth-token-env` or `--relay-auth-token-file`).
+    #[arg(long, conflicts_with_all = ["relay_auth_token_env", "relay_auth_token_file"])]
     relay_auth_token: Option<String>,
+    /// Read `rat_v1` relay authorization token from the named environment variable.
+    #[arg(long, conflicts_with_all = ["relay_auth_token", "relay_auth_token_file"])]
+    relay_auth_token_env: Option<String>,
+    /// Read `rat_v1` relay authorization token from a `0600` non-symlink regular file.
+    #[arg(long, conflicts_with_all = ["relay_auth_token", "relay_auth_token_env"])]
+    relay_auth_token_file: Option<PathBuf>,
     /// Optional path to a DER-encoded CA root cert for local/self-hosted relays.
     #[arg(long)]
     relay_ca_cert_der: Option<PathBuf>,
     /// Force 100% of QUIC packets through `--relay-url` (disables direct IP transports).
     #[arg(long)]
     relay_only: bool,
-    /// Register a local TCP loopback target as `name=capability=host:port` (repeatable).
+    /// Register a local target as `name=capability=host:port` or `name=capability=unix:/abs/path.sock` (repeatable).
     /// Example: `--service oap-http=oap_read_runs=127.0.0.1:8080`.
     #[arg(long = "service")]
     services: Vec<String>,
@@ -64,10 +68,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
+    // Register SIGTERM before binding UDS / starting endpoint / printing readiness so early
+    // supervisor stops always remove the UDS socket cleanly.
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
     let relay_ca_cert_der = match args.relay_ca_cert_der {
         Some(ref path) => Some(CertificateDer::from(fs::read(path)?)),
         None => None,
     };
+
+    let relay_auth_token = load_relay_auth_token(
+        args.relay_auth_token.as_deref(),
+        args.relay_auth_token_env.as_deref(),
+        args.relay_auth_token_file.as_deref(),
+    )?;
 
     let mut registered_services = Vec::with_capacity(args.services.len());
     for spec in &args.services {
@@ -78,7 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         state_dir: args.state_dir,
         policy_path: args.policy_path,
         relay_url: args.relay_url,
-        relay_auth_token: args.relay_auth_token,
+        relay_auth_token,
         relay_ca_cert_der,
         relay_only: args.relay_only,
         services: registered_services,
@@ -101,36 +116,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", serde_json::to_string(&banner)?);
     }
 
+    #[cfg(unix)]
+    wait_for_shutdown(&server, &mut sigterm).await?;
+    #[cfg(not(unix))]
     tokio::signal::ctrl_c().await?;
+
     server.shutdown().await;
     Ok(())
 }
 
-fn parse_service_spec(spec: &str) -> Result<RegisteredService, Box<dyn std::error::Error>> {
-    let mut parts = spec.splitn(3, '=');
-    let name = parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("invalid --service `{spec}`: missing name"))?;
-    let cap_str = parts
-        .next()
-        .ok_or_else(|| format!("invalid --service `{spec}`: missing capability"))?;
-    let target_str = parts
-        .next()
-        .ok_or_else(|| format!("invalid --service `{spec}`: missing target"))?;
-
-    let required_capability: Capability = serde_json::from_str(&format!("\"{cap_str}\""))
-        .map_err(|err| format!("unknown capability `{cap_str}`: {err}"))?;
-    let addr: SocketAddr = target_str
-        .parse()
-        .map_err(|err| format!("invalid socket addr `{target_str}`: {err}"))?;
-    if !addr.ip().is_loopback() {
-        return Err(format!("service target `{addr}` must be a loopback address").into());
+#[cfg(unix)]
+async fn wait_for_shutdown(
+    server: &UdsControlServer,
+    sigterm: &mut tokio::signal::unix::Signal,
+) -> Result<(), Box<dyn std::error::Error>> {
+    tokio::select! {
+        res = tokio::signal::ctrl_c() => {
+            res?;
+        }
+        _ = sigterm.recv() => {}
+        () = server.wait_for_shutdown() => {}
     }
-
-    Ok(RegisteredService {
-        name: name.to_string(),
-        required_capability,
-        target: LocalServiceTarget::LoopbackTcp(addr),
-    })
+    Ok(())
 }

@@ -4,7 +4,7 @@
 //! native hosts and `wasm32-unknown-unknown`.
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) mod fs_secure;
+pub mod fs_secure;
 
 pub mod grant;
 pub mod identity;

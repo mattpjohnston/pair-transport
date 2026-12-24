@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use pair_core::grant::GrantScope;
+use pair_core::grant::{Capability, GrantScope};
 use pair_core::identity::EndpointId;
 use serde::{Deserialize, Serialize};
 
@@ -265,6 +265,30 @@ pub struct BaroRpcParams {
     pub direct_addrs: Vec<SocketAddr>,
 }
 
+/// Parameters for local-only UDS `service.retarget`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetargetServiceParams {
+    pub name: String,
+    pub target: String,
+    #[serde(default)]
+    pub required_capability: Option<Capability>,
+}
+
+/// Result returned by local-only UDS `service.retarget`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetargetServiceResult {
+    pub name: String,
+    pub required_capability: Capability,
+    pub target: String,
+    pub created: bool,
+}
+
+/// Result returned by local-only UDS `helper.shutdown`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShutdownResult {
+    pub shutting_down: bool,
+}
+
 /// Result returned by UDS `status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusResult {
@@ -273,6 +297,8 @@ pub struct StatusResult {
     pub relay_url: Option<String>,
     pub direct_addrs: Vec<SocketAddr>,
     pub policy_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_error: Option<String>,
     pub active_peers: Vec<EndpointId>,
     pub pending_invites: Vec<PendingInviteSummary>,
 }

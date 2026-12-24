@@ -63,4 +63,17 @@ step "Cloudflare Worker checks (edge/pair-edge)"
   pnpm test
 )
 
+step "Shell script syntax & lint checks (scripts/check + deploy/**/*.sh)"
+SHELL_SCRIPTS=("$ROOT/scripts/check")
+while IFS= read -r script; do
+  SHELL_SCRIPTS+=("$script")
+done < <(find "$ROOT/deploy" -type f -name '*.sh' | sort)
+
+for script in "${SHELL_SCRIPTS[@]}"; do
+  bash -n "$script"
+done
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck "${SHELL_SCRIPTS[@]}"
+fi
+
 printf '\nAll pair-transport checks passed.\n' >&2

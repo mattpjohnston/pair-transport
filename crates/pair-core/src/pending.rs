@@ -456,6 +456,18 @@ impl HostInviteStore {
             .collect()
     }
 
+    /// Looks up an invite record matching `presented_token` in constant time without mutating state.
+    pub fn find_by_token(&self, presented_token: &[u8; 32]) -> Option<&HostInviteRecord> {
+        let presented_hash_hex = HEXLOWER.encode(&hash_join_token(presented_token));
+        self.invites.iter().find(|rec| {
+            bool::from(
+                rec.join_token_hash_hex
+                    .as_bytes()
+                    .ct_eq(presented_hash_hex.as_bytes()),
+            )
+        })
+    }
+
     /// Looks up an invite record by `invite_id`.
     pub fn get(&self, invite_id: &str) -> Option<&HostInviteRecord> {
         self.invites.iter().find(|r| r.invite_id == invite_id)
