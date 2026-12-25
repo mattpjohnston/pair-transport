@@ -29,6 +29,8 @@ struct ParsedInviteView {
     relay_url: String,
     tailscale_url: Option<String>,
     host_label: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    direct_addrs: Vec<String>,
     scope: GrantScope,
     expires_at_unix: u64,
 }
@@ -99,6 +101,11 @@ pub fn parse_pair_invite(input: &str) -> Result<String, JsValue> {
         relay_url: invite.relay_url,
         tailscale_url: invite.tailscale_url,
         host_label: invite.host_label,
+        direct_addrs: invite
+            .direct_addrs
+            .into_iter()
+            .map(|a| a.to_string())
+            .collect(),
         scope: invite.scope,
         expires_at_unix: invite.expires_at_unix,
     };

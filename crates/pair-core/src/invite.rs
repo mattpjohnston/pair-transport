@@ -1,5 +1,7 @@
 //! Compact binary `pair-invite/1:` codec, URL `#fragment` support, and TTY-width-checked ANSI QR.
 
+use std::net::SocketAddr;
+
 use data_encoding::BASE64URL_NOPAD;
 use qrcode::{Color, EcLevel, QrCode};
 use sha2::{Digest, Sha256};
@@ -15,9 +17,12 @@ pub const PAIR_INVITE_PREFIX: &str = "pair-invite/1:";
 const INVITE_VERSION_V1: u8 = 1;
 const FLAG_HAS_TAILSCALE_URL: u8 = 0b0000_0001;
 const FLAG_HAS_HOST_LABEL: u8 = 0b0000_0010;
-const ALLOWED_FLAGS_MASK: u8 = FLAG_HAS_TAILSCALE_URL | FLAG_HAS_HOST_LABEL;
+const FLAG_HAS_DIRECT_ADDRS: u8 = 0b0000_0100;
+const ALLOWED_FLAGS_MASK: u8 = FLAG_HAS_TAILSCALE_URL | FLAG_HAS_HOST_LABEL | FLAG_HAS_DIRECT_ADDRS;
 const MAX_URL_LEN: usize = 512;
 const MAX_LABEL_LEN: usize = 64;
+/// Maximum number of direct socket address hints embedded in a single `pair-invite/1:` token.
+pub const MAX_DIRECT_ADDRS: usize = 8;
 
 /// Errors returned while encoding, decoding, or rendering a pairing invite.
 #[derive(Debug, Error)]
@@ -40,6 +45,12 @@ pub enum InviteError {
     /// Host label exceeds length limits.
     #[error("host label too long: {len} bytes (max {MAX_LABEL_LEN})")]
     LabelTooLong { len: usize },
+    /// Too many direct address hints were supplied.
+    #[error("too many direct addresses: {count} (max {MAX_DIRECT_ADDRS})")]
+    TooManyDirectAddrs { count: usize },
+    /// Direct socket address hint is invalid (e.g. port 0, unspecified, or multicast).
+    #[error("invalid direct address `{addr}`: {reason}")]
+    InvalidDirectAddr { addr: String, reason: String },
     /// Fragment URL did not contain a `#fragment` invite.
     #[error("invite url is missing `#fragment` payload")]
     MissingFragment,
@@ -67,6 +78,8 @@ pub struct PairInvite {
     pub tailscale_url: Option<String>,
     /// Optional human-readable host label.
     pub host_label: Option<String>,
+    /// Optional direct socket address hints (used when no relay is configured or for fast LAN/Tailscale dial).
+    pub direct_addrs: Vec<SocketAddr>,
     /// Single-use 256-bit secret sent strictly inside the established PQ QUIC tunnel.
     pub join_token: [u8; 32],
     /// Expiration timestamp (Unix seconds).
@@ -93,6 +106,7 @@ impl PairInvite {
             relay_url,
             tailscale_url: None,
             host_label: None,
+            direct_addrs: Vec::new(),
             join_token,
             expires_at_unix,
             scope,
@@ -114,6 +128,27 @@ impl PairInvite {
             return Err(InviteError::LabelTooLong { len: label.len() });
         }
         self.host_label = Some(label);
+        Ok(self)
+    }
+
+    /// Attaches validated, deduplicated direct socket address hints (<= [`MAX_DIRECT_ADDRS`]).
+    pub fn with_direct_addrs(
+        mut self,
+        addrs: impl IntoIterator<Item = SocketAddr>,
+    ) -> Result<Self, InviteError> {
+        let mut deduped = Vec::new();
+        for addr in addrs {
+            validate_direct_addr(addr)?;
+            if !deduped.contains(&addr) {
+                deduped.push(addr);
+            }
+        }
+        if deduped.len() > MAX_DIRECT_ADDRS {
+            return Err(InviteError::TooManyDirectAddrs {
+                count: deduped.len(),
+            });
+        }
+        self.direct_addrs = deduped;
         Ok(self)
     }
 
@@ -142,6 +177,20 @@ impl PairInvite {
         {
             return Err(InviteError::LabelTooLong { len: label.len() });
         }
+        if self.direct_addrs.len() > MAX_DIRECT_ADDRS {
+            return Err(InviteError::TooManyDirectAddrs {
+                count: self.direct_addrs.len(),
+            });
+        }
+        for (i, addr) in self.direct_addrs.iter().enumerate() {
+            validate_direct_addr(*addr)?;
+            if self.direct_addrs[..i].contains(addr) {
+                return Err(InviteError::InvalidDirectAddr {
+                    addr: addr.to_string(),
+                    reason: "duplicate direct address".into(),
+                });
+            }
+        }
 
         let relay_bytes = self.relay_url.as_bytes();
         let relay_len = u16::try_from(relay_bytes.len()).map_err(|_| InviteError::InvalidUrl {
@@ -155,6 +204,9 @@ impl PairInvite {
         }
         if self.host_label.is_some() {
             flags |= FLAG_HAS_HOST_LABEL;
+        }
+        if !self.direct_addrs.is_empty() {
+            flags |= FLAG_HAS_DIRECT_ADDRS;
         }
 
         let mut out = Vec::with_capacity(80 + relay_bytes.len());
@@ -183,6 +235,29 @@ impl PairInvite {
                 .map_err(|_| InviteError::LabelTooLong { len: label.len() })?;
             out.push(label_len);
             out.extend_from_slice(label_bytes);
+        }
+
+        if !self.direct_addrs.is_empty() {
+            let count = u8::try_from(self.direct_addrs.len()).map_err(|_| {
+                InviteError::TooManyDirectAddrs {
+                    count: self.direct_addrs.len(),
+                }
+            })?;
+            out.push(count);
+            for addr in &self.direct_addrs {
+                match addr {
+                    SocketAddr::V4(v4) => {
+                        out.push(4);
+                        out.extend_from_slice(&v4.ip().octets());
+                        out.extend_from_slice(&v4.port().to_be_bytes());
+                    }
+                    SocketAddr::V6(v6) => {
+                        out.push(6);
+                        out.extend_from_slice(&v6.ip().octets());
+                        out.extend_from_slice(&v6.port().to_be_bytes());
+                    }
+                }
+            }
         }
 
         Ok(out)
@@ -265,6 +340,12 @@ impl PairInvite {
             None
         };
 
+        let direct_addrs = if (flags & FLAG_HAS_DIRECT_ADDRS) != 0 {
+            read_direct_addrs(bytes, &mut cursor)?
+        } else {
+            Vec::new()
+        };
+
         if cursor != bytes.len() {
             return Err(InviteError::InvalidBinary(format!(
                 "trailing bytes after invite payload: {} extra bytes",
@@ -277,6 +358,7 @@ impl PairInvite {
             relay_url,
             tailscale_url,
             host_label,
+            direct_addrs,
             join_token,
             expires_at_unix,
             scope,
@@ -445,6 +527,126 @@ fn validate_relay_url(url: &str) -> Result<(), InviteError> {
         });
     }
     Ok(())
+}
+
+/// Validates a direct socket address hint embedded in a pairing invite.
+pub fn validate_direct_addr(addr: SocketAddr) -> Result<(), InviteError> {
+    if addr.port() == 0 {
+        return Err(InviteError::InvalidDirectAddr {
+            addr: addr.to_string(),
+            reason: "port must be non-zero".into(),
+        });
+    }
+    let invalid_reason = match addr.ip() {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_unspecified() {
+                Some("unspecified address is not allowed")
+            } else if v4.is_multicast() {
+                Some("multicast address is not allowed")
+            } else if v4.is_broadcast() {
+                Some("broadcast address is not allowed")
+            } else {
+                None
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                if mapped.is_unspecified() {
+                    Some("unspecified mapped ipv4 address is not allowed")
+                } else if mapped.is_multicast() {
+                    Some("multicast mapped ipv4 address is not allowed")
+                } else if mapped.is_broadcast() {
+                    Some("broadcast mapped ipv4 address is not allowed")
+                } else {
+                    None
+                }
+            } else if v6.is_unspecified() {
+                Some("unspecified address is not allowed")
+            } else if v6.is_multicast() {
+                Some("multicast address is not allowed")
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(reason) = invalid_reason {
+        return Err(InviteError::InvalidDirectAddr {
+            addr: addr.to_string(),
+            reason: reason.into(),
+        });
+    }
+    Ok(())
+}
+
+fn read_direct_addrs(bytes: &[u8], cursor: &mut usize) -> Result<Vec<SocketAddr>, InviteError> {
+    if *cursor >= bytes.len() {
+        return Err(InviteError::InvalidBinary(
+            "truncated direct_addrs count".into(),
+        ));
+    }
+    let count = usize::from(bytes[*cursor]);
+    *cursor += 1;
+    if count == 0 || count > MAX_DIRECT_ADDRS {
+        return Err(InviteError::InvalidBinary(format!(
+            "invalid direct_addrs count {count}"
+        )));
+    }
+    let mut addrs = Vec::with_capacity(count);
+    for _ in 0..count {
+        if *cursor >= bytes.len() {
+            return Err(InviteError::InvalidBinary(
+                "truncated direct_addr family".into(),
+            ));
+        }
+        let family = bytes[*cursor];
+        *cursor += 1;
+        let addr = match family {
+            4 => {
+                let end = cursor.saturating_add(6);
+                if end > bytes.len() {
+                    return Err(InviteError::InvalidBinary(
+                        "truncated ipv4 direct_addr".into(),
+                    ));
+                }
+                let ip = std::net::Ipv4Addr::new(
+                    bytes[*cursor],
+                    bytes[*cursor + 1],
+                    bytes[*cursor + 2],
+                    bytes[*cursor + 3],
+                );
+                let port = u16::from_be_bytes([bytes[*cursor + 4], bytes[*cursor + 5]]);
+                *cursor = end;
+                SocketAddr::from((ip, port))
+            }
+            6 => {
+                let end = cursor.saturating_add(18);
+                if end > bytes.len() {
+                    return Err(InviteError::InvalidBinary(
+                        "truncated ipv6 direct_addr".into(),
+                    ));
+                }
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&bytes[*cursor..*cursor + 16]);
+                let ip = std::net::Ipv6Addr::from(octets);
+                let port = u16::from_be_bytes([bytes[*cursor + 16], bytes[*cursor + 17]]);
+                *cursor = end;
+                SocketAddr::from((ip, port))
+            }
+            other => {
+                return Err(InviteError::InvalidBinary(format!(
+                    "unknown direct_addr family {other}"
+                )));
+            }
+        };
+        validate_direct_addr(addr)?;
+        if addrs.contains(&addr) {
+            return Err(InviteError::InvalidBinary(format!(
+                "duplicate direct_addr `{addr}`"
+            )));
+        }
+        addrs.push(addr);
+    }
+    Ok(addrs)
 }
 
 fn validate_https_url(url: &str) -> Result<(), InviteError> {
