@@ -49,6 +49,7 @@ const REJECT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(2);
 const REJECT_CLOSE_GRACE: Duration = Duration::from_millis(500);
 const REVOKE_CLOSE_GRACE: Duration = Duration::from_millis(100);
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const REVOKED_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const CLOSE_CODE_REVOKED: u32 = 2;
 const POLICY_WATCH_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -482,10 +483,11 @@ impl RevokedHostsState {
         }
     }
 
-    fn clear_and_bump(&mut self, peer_eid: &EndpointId) {
+    fn clear_and_bump(&mut self, peer_eid: &EndpointId) -> u64 {
         self.revoked.remove(peer_eid);
         let entry = self.epochs.entry(*peer_eid).or_insert(0);
         *entry = entry.saturating_add(1);
+        *entry
     }
 }
 
@@ -1505,7 +1507,7 @@ impl HelperCore {
             self.config.relay_only,
         )?;
         let conn = match tokio::time::timeout(
-            PEER_CONNECT_TIMEOUT,
+            self.connect_timeout_for(&peer_eid),
             endpoint.connect(target_addr, ALPN_PAIR_BARO),
         )
         .await
@@ -1616,6 +1618,27 @@ impl HelperCore {
         ),
         HelperError,
     > {
+        let (conn, send, recv, _rev_epoch) = self
+            .open_tunnel_with_epoch(peer_eid, service, direct_addrs)
+            .await?;
+        Ok((conn, send, recv))
+    }
+
+    /// Opens a tunnel and returns the exact revocation epoch captured when clearing `revoked_by_host`.
+    pub(crate) async fn open_tunnel_with_epoch(
+        self: &Arc<Self>,
+        peer_eid: EndpointId,
+        service: String,
+        direct_addrs: &[SocketAddr],
+    ) -> Result<
+        (
+            Connection,
+            iroh::endpoint::SendStream,
+            iroh::endpoint::RecvStream,
+            u64,
+        ),
+        HelperError,
+    > {
         self.enforce_policy_enabled()?;
         let endpoint = self.ensure_endpoint_online().await?;
         let target_addr = build_endpoint_addr(
@@ -1625,7 +1648,7 @@ impl HelperCore {
             self.config.relay_only,
         )?;
         let conn = match tokio::time::timeout(
-            PEER_CONNECT_TIMEOUT,
+            self.connect_timeout_for(&peer_eid),
             endpoint.connect(target_addr, ALPN_PAIR_TUNNEL),
         )
         .await
@@ -1679,9 +1702,40 @@ impl HelperCore {
             )));
         }
 
-        self.clear_revoked_by_host(&peer_eid);
-        self.track_outbound_connection(peer_eid, conn.clone());
-        Ok((conn, send, recv))
+        let rev_epoch = self.clear_revoked_by_host(&peer_eid);
+        self.track_outbound_connection(peer_eid, conn.clone(), rev_epoch);
+        Ok((conn, send, recv, rev_epoch))
+    }
+
+    fn connect_timeout_for(&self, peer_eid: &EndpointId) -> Duration {
+        if self.is_revoked_by_host(peer_eid) {
+            REVOKED_PROBE_TIMEOUT
+        } else {
+            PEER_CONNECT_TIMEOUT
+        }
+    }
+
+    /// Preserves a remote `CLOSE_CODE_REVOKED` error when finishing a UDS-spliced tunnel.
+    ///
+    /// `noq::Connection::close` overwrites `conn.error` with `LocallyClosed`, so calling it after
+    /// the peer already closed the connection would erase `ApplicationClosed(2, "peer revoked")`.
+    pub(crate) fn finish_outbound_connection(
+        &self,
+        peer_eid: &EndpointId,
+        conn: &Connection,
+        expected_epoch: u64,
+        close_code: u32,
+        close_reason: &[u8],
+    ) {
+        if let Some(reason) = conn.close_reason() {
+            if is_revoked_close_error(&reason)
+                && let Ok(mut state) = self.revoked_by_host.lock()
+            {
+                state.mark_if_epoch(*peer_eid, expected_epoch);
+            }
+            return;
+        }
+        conn.close(close_code.into(), close_reason);
     }
 
     fn is_revoked_by_host(&self, peer_eid: &EndpointId) -> bool {
@@ -1696,10 +1750,10 @@ impl HelperCore {
         }
     }
 
-    fn clear_revoked_by_host(&self, peer_eid: &EndpointId) {
-        if let Ok(mut state) = self.revoked_by_host.lock() {
-            state.clear_and_bump(peer_eid);
-        }
+    fn clear_revoked_by_host(&self, peer_eid: &EndpointId) -> u64 {
+        self.revoked_by_host
+            .lock()
+            .map_or(0, |mut state| state.clear_and_bump(peer_eid))
     }
 
     fn record_if_revoked_close(&self, peer_eid: &EndpointId, conn: &Connection) {
@@ -1726,11 +1780,12 @@ impl HelperCore {
         }
     }
 
-    fn track_outbound_connection(self: &Arc<Self>, peer_eid: EndpointId, conn: Connection) {
-        let expected_epoch = self
-            .revoked_by_host
-            .lock()
-            .map_or(0, |state| state.epoch(&peer_eid));
+    fn track_outbound_connection(
+        self: &Arc<Self>,
+        peer_eid: EndpointId,
+        conn: Connection,
+        expected_epoch: u64,
+    ) {
         if let Ok(mut list) = self.outbound_connections.lock() {
             list.retain(|c| c.close_reason().is_none());
             list.push(conn.clone());
