@@ -2312,7 +2312,6 @@ dependencies = [
  "iroh-relay",
  "pair-core",
  "pair-relay",
- "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -2345,7 +2344,6 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
- "url",
 ]
 
 [[package]]

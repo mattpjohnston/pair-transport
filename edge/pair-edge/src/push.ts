@@ -84,7 +84,7 @@ function parseWakeEventType(raw: unknown): WakeEventType | null {
   return null;
 }
 
-export function isAllowedPushProviderHost(hostname: string): boolean {
+function isAllowedPushProviderHost(hostname: string): boolean {
   const lower = hostname.trim().toLowerCase();
   // Reject IPv4/IPv6 literals outright.
   if (lower.includes(":") || /^\d+(\.\d+){3}$/.test(lower)) {
@@ -282,7 +282,7 @@ export async function dispatchVapidWake(
   };
 }
 
-export async function defaultFetchPushDispatcher(req: PushDispatchRequest): Promise<{ ok: boolean; status: number }> {
+async function defaultFetchPushDispatcher(req: PushDispatchRequest): Promise<{ ok: boolean; status: number }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);
   try {

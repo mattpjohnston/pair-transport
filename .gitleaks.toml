@@ -1,0 +1,10 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Env var names and RFC 6455 sample WebSocket nonce used in tests and docs"
+regexTarget = "secret"
+regexes = [
+    '^(env\.)?(RAT_SIGNING_PRIVATE_KEY_PKCS8_B64|VAPID_PRIVATE_KEY_PKCS8_B64)$',
+    '^dGhlIHNhbXBsZSBub25jZQ==$',
+]

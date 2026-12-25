@@ -2,9 +2,9 @@
  * Web Crypto Ed25519 signing/verification for `rat_v1` relay tokens and ES256 VAPID JWTs.
  */
 
-export const RAT_V1_PREFIX = "rat_v1";
-export const RELAY_TOKEN_PROOF_PREFIX = "pair-edge/relay-token/v1";
-export const PUSH_PROOF_PREFIX = "pair-edge/push/v1";
+const RAT_V1_PREFIX = "rat_v1";
+const RELAY_TOKEN_PROOF_PREFIX = "pair-edge/relay-token/v1";
+const PUSH_PROOF_PREFIX = "pair-edge/push/v1";
 
 export type TokenTier = "bootstrap" | "paired";
 
@@ -43,7 +43,7 @@ function isCryptoKeyPair(value: CryptoKey | CryptoKeyPair): value is CryptoKeyPa
   return "publicKey" in value && "privateKey" in value;
 }
 
-export function bytesToHex(bytes: Uint8Array): string {
+function bytesToHex(bytes: Uint8Array): string {
   let out = "";
   for (const byte of bytes) {
     out += byte.toString(16).padStart(2, "0");
@@ -51,7 +51,7 @@ export function bytesToHex(bytes: Uint8Array): string {
   return out;
 }
 
-export function hexToBytes(hex: string): Uint8Array | null {
+function hexToBytes(hex: string): Uint8Array | null {
   const normalized = hex.trim().toLowerCase();
   if (normalized.length === 0 || normalized.length % 2 !== 0 || !/^[0-9a-f]+$/.test(normalized)) {
     return null;
@@ -72,7 +72,7 @@ export function base64UrlEncode(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
-export function base64UrlDecode(input: string): Uint8Array | null {
+function base64UrlDecode(input: string): Uint8Array | null {
   if (!/^[A-Za-z0-9_-]+$/.test(input)) {
     return null;
   }
@@ -90,7 +90,7 @@ export function base64UrlDecode(input: string): Uint8Array | null {
   }
 }
 
-export function base64AnyDecode(input: string): Uint8Array | null {
+function base64AnyDecode(input: string): Uint8Array | null {
   const cleaned = input.trim().replace(/\s+/g, "");
   if (cleaned.length === 0 || !/^[A-Za-z0-9+/_-]+={0,2}$/.test(cleaned)) {
     return null;
