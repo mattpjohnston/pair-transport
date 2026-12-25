@@ -2298,3 +2298,101 @@ async fn revocation_reports_peer_revoked_live_and_after_idle_and_dial_times_out(
     host_core.shutdown_endpoint().await;
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn uds_dial_preserves_revocation_close_reason_and_fails_fast() {
+    let dir = unique_temp_dir("uds-dial-revoke");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tcp");
+    let tcp_addr = listener.local_addr().expect("tcp addr");
+    let tcp_server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut host_cfg = helper_config(dir.join("host"));
+    host_cfg.services.push(RegisteredService {
+        name: "baro-stream".into(),
+        required_capability: Capability::BaroReadTelemetry,
+        target: LocalServiceTarget::LoopbackTcp(tcp_addr),
+    });
+    let host_core = HelperCore::new(host_cfg).expect("host core");
+    let client_core = HelperCore::new(helper_config(dir.join("client"))).expect("client core");
+    let client_sock = dir.join("client.sock");
+    let _uds = UdsControlServer::bind(&client_sock, client_core.clone()).expect("bind client uds");
+
+    let host_addrs = pair_helpers_direct(&host_core, &client_core, GrantScope::BaroReadOnly).await;
+    let dial_req = format!(
+        "{}\n",
+        serde_json::json!({
+            "method": "dial",
+            "params": {
+                "peer_eid": host_core.endpoint_id(),
+                "service": "baro-stream",
+                "direct_addrs": host_addrs,
+            }
+        })
+    );
+
+    let mut s1 = UnixStream::connect(&client_sock).await.expect("connect s1");
+    s1.write_all(dial_req.as_bytes()).await.expect("write dial");
+    let mut r1 = BufReader::new(&mut s1);
+    let mut line1 = String::new();
+    r1.read_line(&mut line1).await.expect("read ok");
+    let ok_resp: serde_json::Value = serde_json::from_str(&line1).expect("json");
+    assert_eq!(ok_resp["ok"], true, "first dial failed: {ok_resp}");
+
+    // Revoke on host (closes live tunnel and shuts host endpoint down idle).
+    assert!(
+        host_core
+            .revoke_peer_local(client_core.endpoint_id())
+            .await
+            .expect("revoke")
+    );
+    let mut drained = Vec::new();
+    let eof_res = tokio::time::timeout(Duration::from_secs(2), r1.read_to_end(&mut drained)).await;
+    assert!(
+        eof_res.as_ref().is_ok_and(Result::is_ok),
+        "s1 must hit clean EOF after host revocation: {eof_res:?}"
+    );
+    drop(s1);
+
+    // Next UDS dial must fail fast (< 3s) with 403 peer_revoked.
+    let started = std::time::Instant::now();
+    let mut s2 = UnixStream::connect(&client_sock).await.expect("connect s2");
+    s2.write_all(dial_req.as_bytes())
+        .await
+        .expect("write dial 2");
+    let mut r2 = BufReader::new(&mut s2);
+    let mut line2 = String::new();
+    r2.read_line(&mut line2).await.expect("read err");
+    let elapsed = started.elapsed();
+    let err_resp: serde_json::Value = serde_json::from_str(&line2).expect("json 2");
+    assert_eq!(err_resp["ok"], false, "second dial must fail: {err_resp}");
+    assert_eq!(err_resp["status"], 403, "expected 403: {err_resp}");
+    assert!(
+        err_resp["error"]
+            .as_str()
+            .is_some_and(|m| m.contains("peer_revoked")),
+        "expected peer_revoked error, got {err_resp}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "revoked UDS dial took too long: {elapsed:?}"
+    );
+
+    tcp_server.abort();
+    client_core.shutdown_endpoint().await;
+    host_core.shutdown_endpoint().await;
+    let _ = fs::remove_dir_all(&dir);
+}

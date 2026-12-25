@@ -529,44 +529,62 @@ async fn handle_local_stream<S>(
         return;
     }
     if req.method == "dial" {
-        let params: DialParams = match serde_json::from_value(req.params) {
-            Ok(p) => p,
-            Err(err) => {
-                let _ = write_json_line(
-                    &mut stream,
-                    &UdsResponse::error(400, format!("invalid dial params: {err}")),
-                )
-                .await;
-                return;
-            }
-        };
-        match core
-            .open_tunnel(params.peer_eid, params.service, &params.direct_addrs)
-            .await
-        {
-            Ok((conn, send, recv)) => {
-                if write_json_line(&mut stream, &UdsResponse::success(serde_json::json!({})))
-                    .await
-                    .is_err()
-                {
-                    conn.close(1u32.into(), b"local write failed");
-                    return;
-                }
-                let mut quic_duplex = tokio::io::join(recv, send);
-                let _ = tokio::io::copy_bidirectional(&mut stream, &mut quic_duplex).await;
-                conn.close(0u32.into(), b"tunnel closed");
-            }
-            Err(err) => {
-                let status = error_to_status(&err);
-                let _ = write_json_line(&mut stream, &UdsResponse::error(status, err.to_string()))
-                    .await;
-            }
-        }
+        handle_dial_request(&core, &mut stream, req.params).await;
         return;
     }
 
     let response = dispatch_control_rpc(&core, req).await;
     let _ = write_json_line(&mut stream, &response).await;
+}
+
+async fn handle_dial_request<S>(core: &Arc<HelperCore>, stream: &mut S, params: serde_json::Value)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let params: DialParams = match serde_json::from_value(params) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = write_json_line(
+                stream,
+                &UdsResponse::error(400, format!("invalid dial params: {err}")),
+            )
+            .await;
+            return;
+        }
+    };
+    match core
+        .open_tunnel_with_epoch(params.peer_eid, params.service, &params.direct_addrs)
+        .await
+    {
+        Ok((conn, send, recv, rev_epoch)) => {
+            if write_json_line(stream, &UdsResponse::success(serde_json::json!({})))
+                .await
+                .is_err()
+            {
+                core.finish_outbound_connection(
+                    &params.peer_eid,
+                    &conn,
+                    rev_epoch,
+                    1,
+                    b"local write failed",
+                );
+                return;
+            }
+            let mut quic_duplex = tokio::io::join(recv, send);
+            let _ = tokio::io::copy_bidirectional(stream, &mut quic_duplex).await;
+            core.finish_outbound_connection(
+                &params.peer_eid,
+                &conn,
+                rev_epoch,
+                0,
+                b"tunnel closed",
+            );
+        }
+        Err(err) => {
+            let status = error_to_status(&err);
+            let _ = write_json_line(stream, &UdsResponse::error(status, err.to_string())).await;
+        }
+    }
 }
 
 async fn dispatch_control_rpc(core: &Arc<HelperCore>, req: UdsRequest) -> UdsResponse {
