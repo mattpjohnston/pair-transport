@@ -1,6 +1,6 @@
 //! `iroh 1.7.0` strict PQ endpoint management, `netwatch` hooks, opt-in mDNS, and stream bridging.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,7 +17,7 @@ use iroh_relay::{RelayConfig, RelayMap};
 use pair_core::fs_secure::{SecureFsError, read_secret_file_0600};
 use pair_core::grant::{Capability, KnownHostRecord, KnownHostStore, PeerGrant, TrustedPeerStore};
 use pair_core::identity::{EndpointId, IdentityKeypair};
-use pair_core::invite::{PairInvite, render_ansi_qr};
+use pair_core::invite::{MAX_DIRECT_ADDRS, PairInvite, render_ansi_qr, validate_direct_addr};
 use pair_core::pending::{HostInviteRecord, HostInviteStore, PendingJoin, ReserveOutcome};
 use pair_core::policy::{DevicePolicy, evaluate_optional_policy_file};
 use pair_core::pq::{strict_pq_provider, verify_strict_pq_provider};
@@ -47,6 +47,9 @@ const MAX_RELAY_AUTH_TOKEN_BYTES: usize = 16 * 1024;
 const JOIN_CONFIRM_TIMEOUT: Duration = Duration::from_secs(300);
 const REJECT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(2);
 const REJECT_CLOSE_GRACE: Duration = Duration::from_millis(500);
+const REVOKE_CLOSE_GRACE: Duration = Duration::from_millis(100);
+const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const CLOSE_CODE_REVOKED: u32 = 2;
 const POLICY_WATCH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Local backend target bridged by [`ALPN_PAIR_TUNNEL`].
@@ -454,11 +457,53 @@ struct PendingDecisionWaiter {
     tx: oneshot::Sender<RemoteControlResponse>,
 }
 
+#[derive(Debug, Default)]
+struct RevokedHostsState {
+    revoked: HashSet<EndpointId>,
+    epochs: HashMap<EndpointId, u64>,
+}
+
+impl RevokedHostsState {
+    fn epoch(&self, peer_eid: &EndpointId) -> u64 {
+        self.epochs.get(peer_eid).copied().unwrap_or(0)
+    }
+
+    fn contains(&self, peer_eid: &EndpointId) -> bool {
+        self.revoked.contains(peer_eid)
+    }
+
+    fn mark_now(&mut self, peer_eid: EndpointId) {
+        self.revoked.insert(peer_eid);
+    }
+
+    fn mark_if_epoch(&mut self, peer_eid: EndpointId, expected_epoch: u64) {
+        if self.epoch(&peer_eid) == expected_epoch {
+            self.revoked.insert(peer_eid);
+        }
+    }
+
+    fn clear_and_bump(&mut self, peer_eid: &EndpointId) {
+        self.revoked.remove(peer_eid);
+        let entry = self.epochs.entry(*peer_eid).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+}
+
+struct JoinDecisionInput<'a> {
+    decision: RemoteControlResponse,
+    pending_path: &'a Path,
+    invite: &'a PairInvite,
+    invite_id: String,
+    sas: String,
+    idempotent_retry: bool,
+    direct_addrs: Vec<SocketAddr>,
+}
+
 /// Core pairing helper state shared across UDS handlers and incoming QUIC streams.
 ///
 /// Lock ordering invariant (when acquiring multiple mutexes): `invites` -> `waiters`.
-/// `services`, `peers`, `known_hosts`, `active_connections`, `outbound_connections`, and
-/// `policy_watcher` are leaf locks never held while acquiring any other mutex.
+/// `services`, `peers`, `known_hosts`, `active_connections`, `outbound_connections`,
+/// `revoked_by_host`, and `policy_watcher` are leaf locks never held while acquiring any other mutex.
 #[derive(Debug)]
 pub struct HelperCore {
     config: HelperConfig,
@@ -473,6 +518,7 @@ pub struct HelperCore {
     next_waiter_id: AtomicU64,
     active_connections: Mutex<BTreeMap<EndpointId, Vec<Connection>>>,
     outbound_connections: Mutex<Vec<Connection>>,
+    revoked_by_host: Mutex<RevokedHostsState>,
     suspended_by_policy: AtomicBool,
     policy_watcher: Mutex<Option<PolicyWatcherSlot>>,
     endpoint_slot: AsyncMutex<Option<ActiveEndpoint>>,
@@ -524,6 +570,7 @@ impl HelperCore {
             next_waiter_id: AtomicU64::new(1),
             active_connections: Mutex::new(BTreeMap::new()),
             outbound_connections: Mutex::new(Vec::new()),
+            revoked_by_host: Mutex::new(RevokedHostsState::default()),
             suspended_by_policy: AtomicBool::new(false),
             policy_watcher: Mutex::new(None),
             endpoint_slot: AsyncMutex::new(None),
@@ -1075,6 +1122,12 @@ impl HelperCore {
         if let Some(label) = params.host_label {
             invite = invite.with_host_label(label)?;
         }
+        if !self.config.relay_only {
+            let embedded = select_invite_direct_addrs(&direct_addrs);
+            if !embedded.is_empty() {
+                invite = invite.with_direct_addrs(embedded)?;
+            }
+        }
 
         let record = HostInviteRecord::open_from_invite(&invite, now, effective_grant_ttl);
         let invite_id = record.invite_id.clone();
@@ -1220,31 +1273,37 @@ impl HelperCore {
             .map_err(|_| HelperError::Transport("peers lock poisoned".into()))?
             .revoke(&peer_eid)?;
 
-        if let Ok(mut conns) = self.active_connections.lock()
+        let closed_any = if let Ok(mut conns) = self.active_connections.lock()
             && let Some(list) = conns.remove(&peer_eid)
         {
+            let had_conns = !list.is_empty();
             for conn in list {
-                conn.close(2u32.into(), b"peer revoked");
+                conn.close(CLOSE_CODE_REVOKED.into(), b"peer revoked");
             }
+            had_conns
+        } else {
+            false
+        };
+        if closed_any {
+            // Allow the QUIC application-close frame to depart before idle endpoint teardown.
+            tokio::time::sleep(REVOKE_CLOSE_GRACE).await;
         }
 
         self.maybe_shutdown_if_idle().await;
         Ok(revoked)
     }
 
-    /// Joins a remote host using an out-of-band `pair-invite/1:...` or `#fragment` URL.
-    pub async fn join_host(
-        self: &Arc<Self>,
-        params: JoinParams,
-    ) -> Result<JoinResult, HelperError> {
+    fn parse_and_validate_join_invite(
+        &self,
+        raw_invite: &str,
+    ) -> Result<(PairInvite, u64), HelperError> {
         let policy = self.enforce_policy_enabled()?;
-
-        let invite = if params.invite.trim().starts_with("http://")
-            || params.invite.trim().starts_with("https://")
+        let invite = if raw_invite.trim().starts_with("http://")
+            || raw_invite.trim().starts_with("https://")
         {
-            PairInvite::from_fragment_url(&params.invite)?
+            PairInvite::from_fragment_url(raw_invite)?
         } else {
-            PairInvite::decode(&params.invite)?
+            PairInvite::decode(raw_invite)?
         };
 
         if !policy.allows_scope(invite.scope) {
@@ -1266,6 +1325,15 @@ impl HelperCore {
                 pair_core::pending::PendingError::InviteExpired,
             ));
         }
+        Ok((invite, now))
+    }
+
+    /// Joins a remote host using an out-of-band `pair-invite/1:...` or `#fragment` URL.
+    pub async fn join_host(
+        self: &Arc<Self>,
+        params: JoinParams,
+    ) -> Result<JoinResult, HelperError> {
+        let (invite, now) = self.parse_and_validate_join_invite(&params.invite)?;
 
         // Persist crash-safe PendingJoin BEFORE dialing so restarts reuse our exact EndpointId.
         let pending_path = self.config.state_dir.join("pending_join.json");
@@ -1273,20 +1341,31 @@ impl HelperCore {
         pending.save(&pending_path)?;
 
         let endpoint = self.ensure_endpoint_online().await?;
+        let effective_direct_addrs = merge_join_direct_addrs(
+            &params.direct_addrs,
+            &invite.direct_addrs,
+            self.config.relay_only,
+        );
+        let relay_hint = self.config.relay_url.as_deref().or_else(|| {
+            (!is_placeholder_relay_url(&invite.relay_url) || self.config.relay_only)
+                .then_some(invite.relay_url.as_str())
+        });
         let target_addr = build_endpoint_addr(
             invite.host_eid,
-            self.config
-                .relay_url
-                .as_deref()
-                .or(Some(invite.relay_url.as_str())),
-            &params.direct_addrs,
+            relay_hint,
+            &effective_direct_addrs,
             self.config.relay_only,
         )?;
 
-        let conn = endpoint
-            .connect(target_addr, ALPN_PAIR_CONTROL)
-            .await
-            .map_err(|err| HelperError::Transport(format!("connect failed: {err}")))?;
+        let conn = tokio::time::timeout(
+            PEER_CONNECT_TIMEOUT,
+            endpoint.connect(target_addr, ALPN_PAIR_CONTROL),
+        )
+        .await
+        .map_err(|_| {
+            HelperError::Transport("host unreachable (offline or pairing window closed)".into())
+        })?
+        .map_err(|err| HelperError::Transport(format!("connect failed: {err}")))?;
 
         let local_sas = derive_connection_sas(&conn, &invite.host_eid, &self.endpoint_id())?;
         let (mut send, mut recv) = conn
@@ -1322,30 +1401,36 @@ impl HelperCore {
                 approved: None,
                 scope: None,
                 reason: None,
+                direct_addrs: effective_direct_addrs,
+                relay_url: (!is_placeholder_relay_url(&invite.relay_url))
+                    .then_some(invite.relay_url),
+                host_label: invite.host_label,
             });
         }
 
         let decision: RemoteControlResponse = read_json_line(&mut reader).await?;
         conn.close(0u32.into(), b"join complete");
-        self.apply_join_decision(
+        self.apply_join_decision(JoinDecisionInput {
             decision,
-            &pending_path,
-            &invite,
+            pending_path: &pending_path,
+            invite: &invite,
             invite_id,
-            local_sas.digits(),
+            sas: local_sas.digits(),
             idempotent_retry,
-        )
+            direct_addrs: effective_direct_addrs,
+        })
     }
 
-    fn apply_join_decision(
-        &self,
-        decision: RemoteControlResponse,
-        pending_path: &Path,
-        invite: &PairInvite,
-        invite_id: String,
-        sas: String,
-        idempotent_retry: bool,
-    ) -> Result<JoinResult, HelperError> {
+    fn apply_join_decision(&self, input: JoinDecisionInput<'_>) -> Result<JoinResult, HelperError> {
+        let JoinDecisionInput {
+            decision,
+            pending_path,
+            invite,
+            invite_id,
+            sas,
+            idempotent_retry,
+            direct_addrs,
+        } = input;
         match decision {
             RemoteControlResponse::JoinDecision {
                 invite_id: _,
@@ -1364,6 +1449,7 @@ impl HelperCore {
                             invite.scope
                         )));
                     }
+                    self.clear_revoked_by_host(&invite.host_eid);
                     // Store outbound host metadata in `known_hosts.json` (NEVER inbound `trusted_peers.json`)
                     // so joining a host cannot grant that host reverse inbound privileges on this device!
                     let record = KnownHostRecord {
@@ -1386,6 +1472,10 @@ impl HelperCore {
                     approved: Some(approved),
                     scope: if approved { Some(invite.scope) } else { None },
                     reason,
+                    direct_addrs,
+                    relay_url: (!is_placeholder_relay_url(&invite.relay_url))
+                        .then_some(invite.relay_url.clone()),
+                    host_label: invite.host_label.clone(),
                 })
             }
             RemoteControlResponse::Error {
@@ -1414,19 +1504,59 @@ impl HelperCore {
             direct_addrs,
             self.config.relay_only,
         )?;
-        let conn = endpoint
-            .connect(target_addr, ALPN_PAIR_BARO)
-            .await
-            .map_err(|err| HelperError::Transport(format!("baro connect failed: {err}")))?;
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|err| HelperError::Transport(format!("open_bi failed: {err}")))?;
-        write_json_line(&mut send, &BaroFrameRequest { op }).await?;
+        let conn = match tokio::time::timeout(
+            PEER_CONNECT_TIMEOUT,
+            endpoint.connect(target_addr, ALPN_PAIR_BARO),
+        )
+        .await
+        {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(err)) => {
+                return Err(self.map_peer_connect_failure(&peer_eid, Some(&err.to_string())));
+            }
+            Err(_) => return Err(self.map_peer_connect_failure(&peer_eid, None)),
+        };
+        let (mut send, mut recv) = match conn.open_bi().await {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.record_if_revoked_close(&peer_eid, &conn);
+                return Err(self.map_peer_connect_failure(&peer_eid, Some(&err.to_string())));
+            }
+        };
+        if let Err(err) = write_json_line(&mut send, &BaroFrameRequest { op }).await {
+            self.record_if_revoked_close(&peer_eid, &conn);
+            if self.is_revoked_by_host(&peer_eid) {
+                return Err(HelperError::PermissionDenied(
+                    "peer_revoked: access was revoked by host".into(),
+                ));
+            }
+            return Err(err);
+        }
         let _ = send.finish();
 
         let mut reader = BufReader::new(&mut recv);
-        let resp: BaroFrameResponse = read_json_line(&mut reader).await?;
+        let resp: BaroFrameResponse = match read_json_line(&mut reader).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                self.record_if_revoked_close(&peer_eid, &conn);
+                if self.is_revoked_by_host(&peer_eid) {
+                    return Err(HelperError::PermissionDenied(
+                        "peer_revoked: access was revoked by host".into(),
+                    ));
+                }
+                return Err(err);
+            }
+        };
+        if !resp.ok
+            && resp
+                .error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("peer_revoked"))
+        {
+            self.mark_revoked_by_host(peer_eid);
+        } else if resp.ok {
+            self.clear_revoked_by_host(&peer_eid);
+        }
         conn.close(0u32.into(), b"done");
         Ok(resp)
     }
@@ -1494,33 +1624,127 @@ impl HelperCore {
             direct_addrs,
             self.config.relay_only,
         )?;
-        let conn = endpoint
-            .connect(target_addr, ALPN_PAIR_TUNNEL)
-            .await
-            .map_err(|err| HelperError::Transport(format!("tunnel connect failed: {err}")))?;
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|err| HelperError::Transport(format!("open_bi failed: {err}")))?;
-        write_json_line(&mut send, &TunnelOpenRequest { service }).await?;
+        let conn = match tokio::time::timeout(
+            PEER_CONNECT_TIMEOUT,
+            endpoint.connect(target_addr, ALPN_PAIR_TUNNEL),
+        )
+        .await
+        {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(err)) => {
+                return Err(self.map_peer_connect_failure(&peer_eid, Some(&err.to_string())));
+            }
+            Err(_) => return Err(self.map_peer_connect_failure(&peer_eid, None)),
+        };
+        let (mut send, mut recv) = match conn.open_bi().await {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.record_if_revoked_close(&peer_eid, &conn);
+                return Err(self.map_peer_connect_failure(&peer_eid, Some(&err.to_string())));
+            }
+        };
+        if let Err(err) = write_json_line(&mut send, &TunnelOpenRequest { service }).await {
+            self.record_if_revoked_close(&peer_eid, &conn);
+            if self.is_revoked_by_host(&peer_eid) {
+                return Err(HelperError::PermissionDenied(
+                    "peer_revoked: access was revoked by host".into(),
+                ));
+            }
+            return Err(err);
+        }
 
-        let resp: TunnelOpenResponse = read_json_line_unbuffered(&mut recv).await?;
+        let resp: TunnelOpenResponse = match read_json_line_unbuffered(&mut recv).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                self.record_if_revoked_close(&peer_eid, &conn);
+                if self.is_revoked_by_host(&peer_eid) {
+                    return Err(HelperError::PermissionDenied(
+                        "peer_revoked: access was revoked by host".into(),
+                    ));
+                }
+                return Err(err);
+            }
+        };
         if !resp.ok {
+            if resp
+                .error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("peer_revoked"))
+            {
+                self.mark_revoked_by_host(peer_eid);
+            }
             conn.close(1u32.into(), b"tunnel rejected");
             return Err(HelperError::PermissionDenied(resp.error.unwrap_or_else(
                 || format!("tunnel denied with status {}", resp.status),
             )));
         }
 
-        self.track_outbound_connection(conn.clone());
+        self.clear_revoked_by_host(&peer_eid);
+        self.track_outbound_connection(peer_eid, conn.clone());
         Ok((conn, send, recv))
     }
 
-    fn track_outbound_connection(&self, conn: Connection) {
+    fn is_revoked_by_host(&self, peer_eid: &EndpointId) -> bool {
+        self.revoked_by_host
+            .lock()
+            .is_ok_and(|state| state.contains(peer_eid))
+    }
+
+    fn mark_revoked_by_host(&self, peer_eid: EndpointId) {
+        if let Ok(mut state) = self.revoked_by_host.lock() {
+            state.mark_now(peer_eid);
+        }
+    }
+
+    fn clear_revoked_by_host(&self, peer_eid: &EndpointId) {
+        if let Ok(mut state) = self.revoked_by_host.lock() {
+            state.clear_and_bump(peer_eid);
+        }
+    }
+
+    fn record_if_revoked_close(&self, peer_eid: &EndpointId, conn: &Connection) {
+        if let Some(reason) = conn.close_reason()
+            && is_revoked_close_error(&reason)
+        {
+            self.mark_revoked_by_host(*peer_eid);
+        }
+    }
+
+    fn map_peer_connect_failure(&self, peer_eid: &EndpointId, detail: Option<&str>) -> HelperError {
+        if self.is_revoked_by_host(peer_eid) {
+            return HelperError::PermissionDenied(
+                "peer_revoked: access was revoked by host".into(),
+            );
+        }
+        match detail {
+            Some(msg) => HelperError::Transport(format!(
+                "peer unreachable (host offline, pairing idle, or access revoked): {msg}"
+            )),
+            None => HelperError::Transport(
+                "peer unreachable (host offline, pairing idle, or access revoked)".into(),
+            ),
+        }
+    }
+
+    fn track_outbound_connection(self: &Arc<Self>, peer_eid: EndpointId, conn: Connection) {
+        let expected_epoch = self
+            .revoked_by_host
+            .lock()
+            .map_or(0, |state| state.epoch(&peer_eid));
         if let Ok(mut list) = self.outbound_connections.lock() {
             list.retain(|c| c.close_reason().is_none());
-            list.push(conn);
+            list.push(conn.clone());
         }
+        let weak_core = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let reason = conn.closed().await;
+            if is_revoked_close_error(&reason)
+                && let Some(core) = weak_core.upgrade()
+                && let Ok(mut state) = core.revoked_by_host.lock()
+            {
+                state.mark_if_epoch(peer_eid, expected_epoch);
+            }
+        });
     }
 
     async fn maybe_shutdown_if_idle(&self) {
@@ -1557,12 +1781,19 @@ impl HelperCore {
     ) -> Result<PeerGrant, (&'static str, String)> {
         let policy = self.enforce_inbound_policy()?;
         let now = now_unix();
-        let grant = self
-            .peers
-            .lock()
-            .ok()
-            .and_then(|peers| peers.get_active(remote_eid, now).cloned())
-            .ok_or_else(|| ("permission_denied", "peer not authorized".to_string()))?;
+        let (grant, was_revoked) = self.peers.lock().ok().map_or((None, false), |peers| {
+            (
+                peers.get_active(remote_eid, now).cloned(),
+                peers.is_revoked(remote_eid),
+            )
+        });
+        let Some(grant) = grant else {
+            return if was_revoked {
+                Err(("peer_revoked", "peer grant was revoked by host".to_string()))
+            } else {
+                Err(("permission_denied", "peer not authorized".to_string()))
+            };
+        };
         if !policy.allows_scope(grant.scope) {
             return Err((
                 "policy_disabled",
@@ -1597,6 +1828,94 @@ impl HelperCore {
             }
         }
     }
+}
+
+fn is_revoked_close_error(err: &iroh::endpoint::ConnectionError) -> bool {
+    matches!(
+        err,
+        iroh::endpoint::ConnectionError::ApplicationClosed(app)
+            if app.error_code == CLOSE_CODE_REVOKED.into()
+                || app.reason.as_ref() == b"peer revoked"
+                || app.reason.as_ref() == b"peer_revoked"
+    )
+}
+
+fn merge_join_direct_addrs(
+    param_addrs: &[SocketAddr],
+    invite_addrs: &[SocketAddr],
+    relay_only: bool,
+) -> Vec<SocketAddr> {
+    if relay_only {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for addr in param_addrs
+        .iter()
+        .copied()
+        .chain(invite_addrs.iter().copied())
+    {
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+fn is_placeholder_relay_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.port().is_some()
+        || !matches!(parsed.path(), "" | "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    parsed.host_str().is_some_and(|host| {
+        matches!(
+            host.to_ascii_lowercase().as_str(),
+            "localhost" | "127.0.0.1" | "[::1]"
+        )
+    })
+}
+
+fn select_invite_direct_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut ranked: Vec<(u8, SocketAddr)> = Vec::new();
+    for &addr in addrs {
+        if validate_direct_addr(addr).is_err() {
+            continue;
+        }
+        if ranked.iter().any(|(_, existing)| existing == &addr) {
+            continue;
+        }
+        let rank = match addr {
+            SocketAddr::V4(v4) => {
+                let ip = v4.ip();
+                if !ip.is_loopback() && !ip.is_link_local() {
+                    0
+                } else {
+                    2
+                }
+            }
+            SocketAddr::V6(v6) => {
+                let ip = v6.ip();
+                let is_local_like = ip.to_ipv4_mapped().map_or_else(
+                    || ip.is_loopback() || ip.is_unicast_link_local(),
+                    |mapped| mapped.is_loopback() || mapped.is_link_local(),
+                );
+                if is_local_like { 3 } else { 1 }
+            }
+        };
+        ranked.push((rank, addr));
+    }
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked
+        .into_iter()
+        .map(|(_, addr)| addr)
+        .take(MAX_DIRECT_ADDRS)
+        .collect()
 }
 
 /// RAII guard removing a closed incoming QUIC connection from `active_connections`.

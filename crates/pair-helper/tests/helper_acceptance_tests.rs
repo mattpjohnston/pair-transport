@@ -22,12 +22,16 @@ use iroh::{EndpointAddr, RelayMode};
 use pair_core::fs_secure::write_secret_file_0600;
 use pair_core::grant::{Capability, GrantScope};
 use pair_core::identity::IdentityKeypair;
+use pair_core::invite::PairInvite;
 use pair_core::pq::classical_only_provider_for_testing;
 #[cfg(unix)]
 use pair_core::token::{TokenKeyring, TokenSigner, TokenTier};
-use pair_helper::endpoint::{HelperConfig, HelperCore, LocalServiceTarget, parse_service_spec};
 #[cfg(unix)]
-use pair_helper::endpoint::{RegisteredService, load_relay_auth_token_with_env};
+use pair_helper::endpoint::load_relay_auth_token_with_env;
+use pair_helper::endpoint::{
+    HelperConfig, HelperCore, HelperError, LocalServiceTarget, RegisteredService,
+    parse_service_spec,
+};
 use pair_helper::protocol::{
     ALPN_PAIR_CONTROL, ConfirmPairingParams, JoinParams, OpenPairingParams, RemoteControlResponse,
     RetargetServiceParams, StatusResult, UdsRequest, UdsResponse,
@@ -2043,6 +2047,254 @@ async fn tcp_auth_service_target_validation_and_pq_tunnel_preface() {
 
     backend_task.abort();
     client_core.shutdown_endpoint().await;
+    host_core.shutdown_endpoint().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn invite_embeds_direct_addrs_and_relay_only_omits_them() {
+    let dir = unique_temp_dir("invite-addrs");
+    let host_core = HelperCore::new(helper_config(dir.join("host"))).expect("host core");
+    let client_core = HelperCore::new(helper_config(dir.join("client"))).expect("client core");
+
+    let opened = host_core
+        .open_pairing(OpenPairingParams {
+            scope: GrantScope::BaroRemoteConfig,
+            ttl_secs: 60,
+            grant_ttl_secs: None,
+            host_label: Some("lab-mac".into()),
+            base_fragment_url: None,
+            terminal_cols: None,
+            terminal_rows: None,
+        })
+        .await
+        .expect("open pairing");
+
+    let decoded = PairInvite::decode(&opened.invite).expect("decode invite");
+    assert!(
+        !decoded.direct_addrs.is_empty(),
+        "non-relay-only invite must embed direct_addrs"
+    );
+
+    // Join with EMPTY params.direct_addrs — must succeed using embedded invite addresses!
+    let joined = client_core
+        .join_host(JoinParams {
+            invite: opened.invite.clone(),
+            peer_label: Some("joiner".into()),
+            direct_addrs: Vec::new(),
+            wait_for_decision: false,
+        })
+        .await
+        .expect("join using embedded direct_addrs");
+    assert!(
+        !joined.direct_addrs.is_empty(),
+        "JoinResult must return effective direct_addrs"
+    );
+    assert_eq!(joined.host_label.as_deref(), Some("lab-mac"));
+    assert_eq!(
+        joined.relay_url, None,
+        "placeholder https://localhost/ relay must be omitted from JoinResult"
+    );
+
+    // Confirm relay_only omits embedded direct_addrs unconditionally using a local dev relay.
+    #[cfg(unix)]
+    {
+        let signer_kp = IdentityKeypair::generate().expect("signer");
+        let signer = TokenSigner::new("kr-ro", signer_kp);
+        let mut keyring = TokenKeyring::new();
+        keyring
+            .insert_public_key("kr-ro", signer.public_key_bytes())
+            .expect("insert pubkey");
+        let relay = PairRelayServer::spawn(PairRelayConfig::dev_localhost(keyring))
+            .await
+            .expect("spawn relay");
+        let cert_der = relay.dev_cert_der().expect("dev cert").clone();
+        let ro_state = dir.join("host-relay-only");
+        let ro_kp = IdentityKeypair::load_or_create(&ro_state.join("identity.key")).expect("ro kp");
+        let exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs()
+            + 900;
+        let ro_tok = signer
+            .mint(ro_kp.endpoint_id(), "local", exp, TokenTier::Bootstrap, 512)
+            .expect("ro tok");
+        let ro_core = HelperCore::new(HelperConfig {
+            state_dir: ro_state,
+            policy_path: None,
+            relay_url: Some(relay.relay_url().to_string()),
+            relay_auth_token: Some(ro_tok),
+            relay_ca_cert_der: Some(cert_der),
+            relay_only: true,
+            services: Vec::new(),
+        })
+        .expect("relay-only core");
+        let ro_opened = ro_core
+            .open_pairing(OpenPairingParams {
+                scope: GrantScope::BaroReadOnly,
+                ttl_secs: 60,
+                grant_ttl_secs: None,
+                host_label: None,
+                base_fragment_url: None,
+                terminal_cols: None,
+                terminal_rows: None,
+            })
+            .await
+            .expect("relay-only open_pairing");
+        let ro_decoded = PairInvite::decode(&ro_opened.invite).expect("decode ro invite");
+        assert_eq!(
+            ro_decoded.direct_addrs,
+            [] as [std::net::SocketAddr; 0],
+            "relay_only invite must not embed direct_addrs"
+        );
+        ro_core.shutdown_endpoint().await;
+    }
+
+    client_core.shutdown_endpoint().await;
+    host_core.shutdown_endpoint().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn revocation_reports_peer_revoked_live_and_after_idle_and_dial_times_out() {
+    let dir = unique_temp_dir("revoke-ux");
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tcp");
+    let tcp_addr = tcp_listener.local_addr().expect("addr");
+    let tcp_server = tokio::spawn(async move {
+        while let Ok((mut s, _)) = tcp_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = s.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+
+    let mut host_cfg = helper_config(dir.join("host"));
+    host_cfg.services.push(RegisteredService {
+        name: "baro-stream".into(),
+        required_capability: Capability::BaroReadTelemetry,
+        target: LocalServiceTarget::LoopbackTcp(tcp_addr),
+    });
+    let host_core = HelperCore::new(host_cfg).expect("host core");
+    let client_core = HelperCore::new(helper_config(dir.join("client"))).expect("client core");
+    let host_addrs = pair_helpers_direct(&host_core, &client_core, GrantScope::BaroReadOnly).await;
+
+    // Also keep a second peer authorized so we test live 403 `peer_revoked` while host stays online.
+    let other_client = HelperCore::new(helper_config(dir.join("other"))).expect("other core");
+    let _ = pair_helpers_direct(&host_core, &other_client, GrantScope::BaroReadOnly).await;
+
+    // 1. Revoke while host stays online -> immediate 403 `peer_revoked` on both tunnel & baro.request.
+    assert!(
+        host_core
+            .revoke_peer_local(client_core.endpoint_id())
+            .await
+            .expect("revoke live")
+    );
+    let online_err = client_core
+        .open_tunnel(host_core.endpoint_id(), "baro-stream".into(), &host_addrs)
+        .await
+        .expect_err("online revoked peer must get 403");
+    assert!(
+        matches!(online_err, HelperError::PermissionDenied(ref msg) if msg.contains("peer_revoked")),
+        "expected live 403 peer_revoked, got {online_err:?}"
+    );
+    let baro_resp = client_core
+        .send_baro_request(host_core.endpoint_id(), "snapshot".into(), &host_addrs)
+        .await
+        .expect("baro.request reply");
+    assert!(!baro_resp.ok);
+    assert!(
+        baro_resp
+            .error
+            .as_deref()
+            .is_some_and(|m| m.contains("peer_revoked")),
+        "expected peer_revoked in baro.request, got {baro_resp:?}"
+    );
+
+    // 2. Re-pair clears revoked_by_host so the client can dial again cleanly.
+    let _ = pair_helpers_direct(&host_core, &client_core, GrantScope::BaroReadOnly).await;
+    let (_rc, mut rs, mut rr) = client_core
+        .open_tunnel(host_core.endpoint_id(), "baro-stream".into(), &host_addrs)
+        .await
+        .expect("re-paired tunnel must succeed");
+    rs.write_all(b"re").await.expect("write");
+    rs.finish().expect("finish");
+    assert_eq!(rr.read_to_end(16).await.expect("read"), b"re");
+    let _ = host_core.revoke_peer_local(client_core.endpoint_id()).await;
+
+    // 3. Test cached close-frame path when host shuts down idle immediately after revoke.
+    let client2 = HelperCore::new(helper_config(dir.join("client2"))).expect("client2 core");
+    let _ = pair_helpers_direct(&host_core, &client2, GrantScope::BaroReadOnly).await;
+    let _ = host_core
+        .revoke_peer_local(other_client.endpoint_id())
+        .await;
+    let (conn2, mut send2, mut recv2) = client2
+        .open_tunnel(host_core.endpoint_id(), "baro-stream".into(), &host_addrs)
+        .await
+        .expect("initial tunnel");
+    send2.write_all(b"ok").await.expect("write");
+    send2.finish().expect("finish");
+    assert_eq!(recv2.read_to_end(16).await.expect("read"), b"ok");
+
+    assert!(
+        host_core
+            .revoke_peer_local(client2.endpoint_id())
+            .await
+            .expect("revoke idle")
+    );
+    let close_res = tokio::time::timeout(Duration::from_secs(2), conn2.closed()).await;
+    assert!(
+        close_res.is_ok(),
+        "expected conn2 to receive revocation close frame within timeout"
+    );
+    // Allow the detached Weak<HelperCore> watcher task to observe conn2.closed().
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut after_revoke = client2
+        .open_tunnel(host_core.endpoint_id(), "baro-stream".into(), &host_addrs)
+        .await
+        .expect_err("revoked peer must fail after idle");
+    if !matches!(&after_revoke, HelperError::PermissionDenied(msg) if msg.contains("peer_revoked"))
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        after_revoke = client2
+            .open_tunnel(host_core.endpoint_id(), "baro-stream".into(), &host_addrs)
+            .await
+            .expect_err("revoked peer must fail after idle on retry");
+    }
+    assert!(
+        matches!(&after_revoke, HelperError::PermissionDenied(msg) if msg.contains("peer_revoked")),
+        "expected PermissionDenied(peer_revoked) after idle, got {after_revoke:?}"
+    );
+
+    // 4. Dialing a separate unreachable peer must fail cleanly within bounded timeout.
+    let ghost = IdentityKeypair::generate().expect("ghost").endpoint_id();
+    let started = std::time::Instant::now();
+    let unreach = client_core
+        .open_tunnel(
+            ghost,
+            "baro-stream".into(),
+            &["127.0.0.1:1".parse().expect("addr")],
+        )
+        .await
+        .expect_err("unreachable peer must fail");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "dial hung too long: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(unreach, HelperError::Transport(ref msg) if msg.contains("peer unreachable")),
+        "expected clear unreachable message, got {unreach:?}"
+    );
+
+    tcp_server.abort();
+    client_core.shutdown_endpoint().await;
+    client2.shutdown_endpoint().await;
+    other_client.shutdown_endpoint().await;
     host_core.shutdown_endpoint().await;
     let _ = fs::remove_dir_all(&dir);
 }

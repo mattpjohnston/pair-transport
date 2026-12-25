@@ -247,6 +247,12 @@ pub struct JoinResult {
     pub approved: Option<bool>,
     pub scope: Option<GrantScope>,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_addrs: Vec<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_label: Option<String>,
 }
 
 /// Parameters for UDS `dial`.

@@ -226,6 +226,11 @@ impl TrustedPeerStore {
         Ok(true)
     }
 
+    /// Returns true if a grant exists for `peer_eid` and has been explicitly revoked.
+    pub fn is_revoked(&self, peer_eid: &EndpointId) -> bool {
+        self.peers.get(peer_eid).is_some_and(|grant| grant.revoked)
+    }
+
     /// Returns the active (non-revoked, non-expired) grant for `peer_eid`, if any.
     pub fn get_active(&self, peer_eid: &EndpointId, now_unix: u64) -> Option<&PeerGrant> {
         self.peers

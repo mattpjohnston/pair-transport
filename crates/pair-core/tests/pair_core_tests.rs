@@ -610,3 +610,139 @@ fn baro_remote_config_scope_round_trip_capabilities_and_policy_allowlist() {
     assert!(ro_only.allows_scope(GrantScope::BaroReadOnly));
     assert!(!ro_only.allows_scope(GrantScope::BaroRemoteConfig));
 }
+
+#[test]
+fn invite_direct_addrs_round_trip_validate_and_stay_backward_compatible() {
+    use std::net::SocketAddr;
+
+    let host = IdentityKeypair::generate().expect("host key");
+    let v4: SocketAddr = "192.168.1.42:51234".parse().expect("v4");
+    let v6: SocketAddr = "[fd00::10]:51235".parse().expect("v6");
+
+    let base = PairInvite::generate(
+        host.endpoint_id(),
+        "https://localhost/",
+        1_800_000_000,
+        GrantScope::BaroRemoteConfig,
+    )
+    .expect("base invite");
+    assert_eq!(base.direct_addrs, [] as [SocketAddr; 0]);
+    let base_bytes = base.to_bytes().expect("base bytes");
+    // Flag bit 0b0000_0100 must remain unset when direct_addrs is empty.
+    assert_eq!(base_bytes[1] & 0b0000_0100, 0);
+    assert_eq!(PairInvite::from_bytes(&base_bytes).expect("decode"), base);
+
+    let with_addrs = base
+        .clone()
+        .with_direct_addrs([v4, v6, v4])
+        .expect("valid addrs deduplicated");
+    assert_eq!(with_addrs.direct_addrs, vec![v4, v6]);
+    let encoded = with_addrs.encode().expect("encode");
+    let decoded = PairInvite::decode(&encoded).expect("decode");
+    assert_eq!(decoded, with_addrs);
+
+    // Reject port 0, unspecified, multicast, broadcast, mapped IPv4 invalid, and > 8 unique entries.
+    for bad in [
+        "192.168.1.1:0",
+        "0.0.0.0:5000",
+        "224.0.0.1:5000",
+        "255.255.255.255:5000",
+        "[::]:5000",
+        "[ff02::1]:5000",
+        "[::ffff:0.0.0.0]:5000",
+        "[::ffff:224.0.0.1]:5000",
+    ] {
+        let addr: SocketAddr = bad.parse().expect("parse bad");
+        assert!(base.clone().with_direct_addrs([addr]).is_err(), "{bad}");
+    }
+    let too_many: Vec<SocketAddr> = (1..=9)
+        .map(|i| format!("192.168.1.{i}:5000").parse().expect("addr"))
+        .collect();
+    assert!(base.clone().with_direct_addrs(too_many).is_err());
+
+    // Direct mutation of pub `direct_addrs` (invalid addr or duplicate) must be rejected by `to_bytes()`.
+    let mut mutated = base.clone();
+    mutated.direct_addrs = vec!["192.168.1.1:0".parse().expect("addr")];
+    assert!(mutated.to_bytes().is_err());
+    mutated.direct_addrs = vec![v4, v4];
+    assert!(mutated.to_bytes().is_err());
+
+    // All three optional flags together round-trip cleanly.
+    let all_flags = base
+        .clone()
+        .with_tailscale_url("https://ws.ts.net")
+        .expect("ts")
+        .with_host_label("ws-ml")
+        .expect("label")
+        .with_direct_addrs([v4, v6])
+        .expect("addrs");
+    let all_bytes = all_flags.to_bytes().expect("all bytes");
+    assert_eq!(all_bytes[1], 0b0000_0111);
+    assert_eq!(
+        PairInvite::from_bytes(&all_bytes).expect("decode"),
+        all_flags
+    );
+
+    // Reject count=0, count=9, duplicate entry, unknown family, truncation, and trailing bytes.
+    assert_corrupt_direct_addrs_rejected(&base_bytes, &decoded);
+}
+
+fn assert_corrupt_direct_addrs_rejected(base_bytes: &[u8], decoded: &PairInvite) {
+    let mut corrupt_zero = base_bytes.to_vec();
+    corrupt_zero[1] |= 0b0000_0100;
+    corrupt_zero.push(0);
+    assert!(PairInvite::from_bytes(&corrupt_zero).is_err());
+
+    let mut corrupt_nine = base_bytes.to_vec();
+    corrupt_nine[1] |= 0b0000_0100;
+    corrupt_nine.push(9);
+    assert!(PairInvite::from_bytes(&corrupt_nine).is_err());
+
+    let mut corrupt_dup = base_bytes.to_vec();
+    corrupt_dup[1] |= 0b0000_0100;
+    corrupt_dup.extend_from_slice(&[
+        2, 4, 192, 168, 1, 1, 0x13, 0x88, 4, 192, 168, 1, 1, 0x13, 0x88,
+    ]);
+    assert!(PairInvite::from_bytes(&corrupt_dup).is_err());
+
+    let mut corrupt_family = base_bytes.to_vec();
+    corrupt_family[1] |= 0b0000_0100;
+    corrupt_family.extend_from_slice(&[1, 9]);
+    assert!(PairInvite::from_bytes(&corrupt_family).is_err());
+
+    let mut corrupt_trunc_v4 = base_bytes.to_vec();
+    corrupt_trunc_v4[1] |= 0b0000_0100;
+    corrupt_trunc_v4.extend_from_slice(&[1, 4, 192, 168]);
+    assert!(PairInvite::from_bytes(&corrupt_trunc_v4).is_err());
+
+    let mut corrupt_trunc_v6 = base_bytes.to_vec();
+    corrupt_trunc_v6[1] |= 0b0000_0100;
+    corrupt_trunc_v6.extend_from_slice(&[1, 6, 0xfd, 0x00]);
+    assert!(PairInvite::from_bytes(&corrupt_trunc_v6).is_err());
+
+    let mut corrupt_trailing = decoded.to_bytes().expect("decoded bytes");
+    corrupt_trailing.push(0);
+    assert!(PairInvite::from_bytes(&corrupt_trailing).is_err());
+}
+
+#[test]
+fn trusted_peer_store_reports_revoked_state() {
+    let dir = unique_temp_dir("is-revoked");
+    let mut store = TrustedPeerStore::load_or_empty(dir.join("peers.json")).expect("store");
+    let peer = IdentityKeypair::generate().expect("peer").endpoint_id();
+    assert!(!store.is_revoked(&peer));
+    store
+        .upsert(PeerGrant {
+            peer_eid: peer,
+            label: None,
+            scope: GrantScope::BaroReadOnly,
+            created_at_unix: 100,
+            expires_at_unix: None,
+            revoked: false,
+        })
+        .expect("upsert");
+    assert!(!store.is_revoked(&peer));
+    assert!(store.revoke(&peer).expect("revoke"));
+    assert!(store.is_revoked(&peer));
+    let _ = std::fs::remove_dir_all(&dir);
+}
