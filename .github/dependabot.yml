@@ -1,0 +1,64 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: sunday
+      time: "04:25"
+      timezone: UTC
+    cooldown:
+      default-days: 3
+    groups:
+      cargo-minor-patch:
+        update-types:
+          - minor
+          - patch
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: gomod
+    directory: /go/pairclient
+    schedule:
+      interval: weekly
+      day: sunday
+      time: "04:25"
+      timezone: UTC
+    cooldown:
+      default-days: 3
+    groups:
+      go-minor-patch:
+        update-types:
+          - minor
+          - patch
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: npm
+    directory: /edge/pair-edge
+    schedule:
+      interval: weekly
+      day: sunday
+      time: "04:25"
+      timezone: UTC
+    cooldown:
+      default-days: 3
+    groups:
+      edge-minor-patch:
+        update-types:
+          - minor
+          - patch
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: sunday
+      time: "04:25"
+      timezone: UTC
+    cooldown:
+      default-days: 3
+    groups:
+      actions-all:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 5

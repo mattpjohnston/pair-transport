@@ -23,7 +23,6 @@ iroh-base.workspace = true
 iroh-mdns-address-lookup.workspace = true
 iroh-relay.workspace = true
 pair-core = { version = "0.1.0", path = "../pair-core" }
-rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true

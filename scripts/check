@@ -24,18 +24,27 @@ step "Rust WASM target check & release size (pair-wasm -> wasm32-unknown-unknown
 cargo clippy -p pair-wasm --target wasm32-unknown-unknown -- -D warnings
 cargo build -p pair-wasm --target wasm32-unknown-unknown --release
 
-WASM_PATH="$ROOT/target/wasm32-unknown-unknown/release/pair_wasm.wasm"
-if [[ -f "$WASM_PATH" ]]; then
-  RAW_BYTES=$(wc -c < "$WASM_PATH")
-  GZIP_BYTES=$(gzip -9 -c "$WASM_PATH" | wc -c)
-  if command -v brotli >/dev/null 2>&1; then
-    BROTLI_BYTES=$(brotli -q 11 -c "$WASM_PATH" | wc -c)
-    printf 'pair_wasm.wasm sizes: raw=%s bytes, gzip=%s bytes, brotli=%s bytes\n' \
-      "$RAW_BYTES" "$GZIP_BYTES" "$BROTLI_BYTES" >&2
-  else
-    printf 'pair_wasm.wasm sizes: raw=%s bytes, gzip=%s bytes\n' \
-      "$RAW_BYTES" "$GZIP_BYTES" >&2
-  fi
+WASM_PATH="${CARGO_TARGET_DIR:-$ROOT/target}/wasm32-unknown-unknown/release/pair_wasm.wasm"
+WASM_RAW_LIMIT=4330000
+WASM_GZIP_LIMIT=1430000
+if [[ ! -f "$WASM_PATH" ]]; then
+  printf 'ERROR: missing expected WASM artifact at %s\n' "$WASM_PATH" >&2
+  exit 1
+fi
+RAW_BYTES=$(wc -c < "$WASM_PATH")
+GZIP_BYTES=$(gzip -9 -c "$WASM_PATH" | wc -c)
+if command -v brotli >/dev/null 2>&1; then
+  BROTLI_BYTES=$(brotli -q 11 -c "$WASM_PATH" | wc -c)
+  printf 'pair_wasm.wasm sizes: raw=%s bytes (limit %s), gzip=%s bytes (limit %s), brotli=%s bytes\n' \
+    "$RAW_BYTES" "$WASM_RAW_LIMIT" "$GZIP_BYTES" "$WASM_GZIP_LIMIT" "$BROTLI_BYTES" >&2
+else
+  printf 'pair_wasm.wasm sizes: raw=%s bytes (limit %s), gzip=%s bytes (limit %s)\n' \
+    "$RAW_BYTES" "$WASM_RAW_LIMIT" "$GZIP_BYTES" "$WASM_GZIP_LIMIT" >&2
+fi
+if (( RAW_BYTES > WASM_RAW_LIMIT || GZIP_BYTES > WASM_GZIP_LIMIT )); then
+  printf 'ERROR: pair_wasm.wasm exceeded size ceiling (raw=%s/%s, gzip=%s/%s)\n' \
+    "$RAW_BYTES" "$WASM_RAW_LIMIT" "$GZIP_BYTES" "$WASM_GZIP_LIMIT" >&2
+  exit 1
 fi
 
 step "Go formatting, vet, zero-CGO build, and race E2E tests (go/pairclient)"

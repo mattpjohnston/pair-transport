@@ -10,14 +10,13 @@ Repository instructions for `pair-transport`.
 - Keep `go/pairclient` strictly `CGO_ENABLED=0` with standard-library runtime dependencies only.
 - Keep `edge/pair-edge` `/v1/push` strictly zero-knowledge (no plaintext prompt, diff, source, stdout/stderr, or secret fields).
 
-## Threat Model & Failure Boundary
+## Docs & Threat Model
 
-- **In scope:** Compromised relay VM (`root`), compromised edge Worker, MITM attempting TLS downgrade to classical `X25519` or pairing interception, stolen `rat_v1` replayed by a different `EndpointId`, second attacker racing a single-use `join_token`, remote peer attempting `ConfirmPairing` or `BaroShutdown`, symlink or writable `device-policy.jsonc` / `identity.key` tampering, and internet freeloaders attempting relay bandwidth exhaustion.
-- **Out of scope:** Compromised local OS user account with direct access to the local `0600` UDS socket and `0600` `identity.key` on the host workstation.
+Read [docs/PRODUCT.md](docs/PRODUCT.md), [docs/DESIGN.md](docs/DESIGN.md), and [docs/SECURITY.md](docs/SECURITY.md) for product scope, protocol ergonomics, and the full threat model.
 
 ## Verification
 
-Run the single canonical repository gate before committing:
+Run the single canonical repository gate before committing (CI additionally runs `gitleaks`, `cargo deny`, `cargo machete`, `go mod tidy -diff`, `govulncheck`, `knip`, and `pnpm audit`):
 
 ```bash
 ./scripts/check
