@@ -27,7 +27,7 @@ jobs:
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: cargo-deny,cargo-machete
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.24"
           cache-dependency-path: go/pairclient/go.mod
@@ -58,7 +58,8 @@ jobs:
           set -euo pipefail
           mkdir -p ../../hygiene-report
           go mod tidy -diff 2>&1 | tee -a ../../hygiene-report/summary.txt
-          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./... 2>&1 | tee -a ../../hygiene-report/summary.txt
+          # setup-go@v7 sets GOTOOLCHAIN=local; govulncheck@v1.11.0 needs Go >= 1.26 alongside pinned Go 1.24.
+          GOTOOLCHAIN=auto go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./... 2>&1 | tee -a ../../hygiene-report/summary.txt
       - name: Weekly edge Worker production audit
         if: always()
         run: |
